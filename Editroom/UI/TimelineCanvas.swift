@@ -2481,7 +2481,7 @@ struct MarkerPanel: View {
 
     private func send(_ markers: [Marker]) {
         guard let prompt = Marker.reviewPrompt(for: markers, excluding: skipped) else { return }
-        ai.prepareReview(prompt)
+        model.magicPrompt = Marker.replacingReview(in: model.magicPrompt, with: prompt)
         model.editingMarker = nil
         // Let the marker popover return focus before presenting the Magic prompt.
         DispatchQueue.main.async {

@@ -67,20 +67,6 @@ final class MagicAgent: ObservableObject {
     /// Finished while the person was in another app: shown on the button until they come back.
     @Published private(set) var ready: String?
     /// The popover's tab, remembered.
-    /// The prompt being typed in the Magic box, kept while it's closed and cleared when it's sent.
-    @Published var prompt = "" {
-        didSet { if oldValue != prompt { draftBeforeReview = nil } }
-    }
-    // Changing the selection replaces the last untouched batch. Preserve handwritten drafts.
-    private var draftBeforeReview: String?
-
-    func prepareReview(_ batch: String) {
-        let draft = draftBeforeReview ?? prompt
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        prompt = trimmed.isEmpty || trimmed == "@selected" ? batch : draft + "\n\n" + batch
-        draftBeforeReview = draft
-    }
-
     @Published var tab: Tab = Tab(rawValue: UserDefaults.standard.string(forKey: "magicTab") ?? "") ?? .claude {
         didSet { UserDefaults.standard.set(tab.rawValue, forKey: "magicTab") }
     }
@@ -167,12 +153,10 @@ final class MagicAgent: ObservableObject {
               let saved = try? JSONDecoder().decode([ModelOption].self, from: data) else { return [] }
         return saved
     }()
-    private var refreshingAntigravityModels = false
+    private var modelRefresh: Task<Void, Never>?
     private var lastAntigravityRefresh: Date?
 
-    private init() {
-        if !CommandLine.arguments.contains("--selftest") { refreshModels() }
-    }
+    private init() {}
 
     static func effortName(_ e: String) -> String {
         switch e {
@@ -182,32 +166,37 @@ final class MagicAgent: ObservableObject {
     }
 
     /// Refreshes dynamically discovered CLI model lists (currently Antigravity's `agy models`) in the background.
-    func refreshModels(force: Bool = false) {
-        guard let cli = AgentConnect.shared.antigravityCLI else { return }
-        guard !refreshingAntigravityModels else { return }
+    func refreshModels(force: Bool = false) async {
+        guard connected(.gemini), let cli = AgentConnect.shared.antigravityCLI else { return }
+        if let pending = modelRefresh {
+            await pending.value
+            if !force { return }
+        }
         if !force, let last = lastAntigravityRefresh, Date().timeIntervalSince(last) < 300 { return }
-        refreshingAntigravityModels = true
         let env = Self.environment
-        Task {
+        let refresh = Task {
+            defer { modelRefresh = nil }
             let output: String? = await Task.detached {
                 let p = Process()
                 p.executableURL = cli
                 p.arguments = ["models"]
                 p.environment = env
-                let out = Pipe(), err = Pipe()
+                let out = Pipe()
                 p.standardOutput = out
-                p.standardError = err
+                p.standardError = FileHandle.nullDevice
                 do { try p.run() } catch { return nil }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
+                    if p.isRunning { p.terminate() }
+                }
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 guard p.terminationStatus == 0 else { return nil }
                 return String(data: data, encoding: .utf8)
             }.value
-            refreshingAntigravityModels = false
-            lastAntigravityRefresh = Date()
             guard let output else { return }
             let parsed = Self.parseAntigravityModels(output)
             guard !parsed.isEmpty else { return }
+            lastAntigravityRefresh = Date()
             if antigravityModels != parsed {
                 antigravityModels = parsed
                 if let data = try? JSONEncoder().encode(parsed) {
@@ -215,19 +204,21 @@ final class MagicAgent: ObservableObject {
                 }
             }
         }
+        modelRefresh = refresh
+        await refresh.value
     }
 
     /// Parses Codex's `~/.codex/models_cache.json` into visible Magic model options, ordered by priority.
-    static func parseCodexModels(from data: Data) -> [ModelOption] {
+    /// A valid cache with no visible models is distinct from an unreadable cache.
+    static func parseCodexModels(from data: Data) -> [ModelOption]? {
         guard let models = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["models"] as? [[String: Any]] else {
-            return []
+            return nil
         }
         var items: [(priority: Int, index: Int, option: ModelOption)] = []
         var seen = Set<String>()
         for (index, m) in models.enumerated() {
-            guard let slug = m["slug"] as? String, !slug.isEmpty, seen.insert(slug).inserted else { continue }
-            let visibility = (m["visibility"] as? String) ?? "list"
-            guard visibility == "list" else { continue }
+            guard m["visibility"] as? String == "list",
+                  let slug = m["slug"] as? String, !slug.isEmpty, seen.insert(slug).inserted else { continue }
             let rawName = (m["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let name = rawName.isEmpty ? slug : rawName
             let blurb = m["description"] as? String ?? ""
@@ -330,9 +321,9 @@ final class MagicAgent: ObservableObject {
             ].map { ModelOption(id: $0.0, name: $0.1, blurb: $0.2, efforts: efforts) }
         case .chatgpt:
             let file = AgentConnect.shared.codexHome.appendingPathComponent("models_cache.json")
-            if let data = try? Data(contentsOf: file) {
-                let discovered = Self.parseCodexModels(from: data)
-                if !discovered.isEmpty { return discovered }
+            if let data = try? Data(contentsOf: file), let discovered = Self.parseCodexModels(from: data) {
+                // With no visible options let Codex choose, omitting both model and effort flags.
+                return discovered.isEmpty ? [ModelOption(id: "", name: "Default", efforts: [], defaultEffort: "")] : discovered
             }
             // Fallback when Codex hasn't written its cache yet.
             return [("gpt-6.2-sol", "GPT-6.2-Sol"), ("gpt-6.3-astra", "GPT-6.3-Astra"),
@@ -356,7 +347,8 @@ final class MagicAgent: ObservableObject {
     }
 
     func effort(for kind: Kind) -> String {
-        let option = models(for: kind).first { $0.id == model(for: kind) }
+        let id = model(for: kind)
+        let option = models(for: kind).first { $0.id == id }
         let saved = UserDefaults.standard.string(forKey: "magicEffort.\(kind.rawValue)") ?? ""
         if let option, option.efforts.contains(saved) { return saved }
         return option?.defaultEffort ?? ""
@@ -481,7 +473,10 @@ final class MagicAgent: ObservableObject {
         let folders = MagicMention.folderLabels(p)
         let mentions = MagicMention.find(in: request, media: p.assets, clips: labels, markers: marks, folders: folders)
         guard !p.clips.isEmpty || !mentions.isEmpty else { return nil }
-        func t(_ s: Double) -> String { String(format: "%.2fs", s) }
+        func t(_ s: Double) -> String {
+            let exact = abs(s - (s * 100).rounded() / 100) > 1e-6
+            return String(format: exact ? "%.6fs" : "%.2fs", s)
+        }
         func track(_ c: Clip) -> String {
             if let i = p.videoTracks.firstIndex(where: { $0.id == c.trackID }) { return "V\(i + 1)" }
             return "A\((p.audioTracks.firstIndex { $0.id == c.trackID } ?? 0) + 1)"
@@ -609,21 +604,27 @@ final class MagicAgent: ObservableObject {
         note = nil
         status = "\(kind.name) is starting"
         started = Date()
-        runDetail = modelLabel(for: kind)
         log("MAGIC AI \(kind.rawValue) request \"\(request)\"")
+        let runID = MagicShow.runID
         Task {
-            guard await serverReady() else {
+            guard runID == MagicShow.runID else { return }
+            let ready = await serverReady()
+            guard runID == MagicShow.runID else { return }
+            guard ready else {
                 alert("Couldn't start Magic", "Editroom couldn't open its connection for \(kind.name).")
                 return done()
             }
-            guard await signIn(kind, cli) else { return done() }
-            guard !stopped, let endpoint = MCPServer.shared.localEndpoint else { return done() }
+            let signedIn = await signIn(kind, cli)
+            // A cancelled refresh may finish after the next request has already started.
+            guard runID == MagicShow.runID else { return }
+            guard signedIn, !stopped, connected(kind), let endpoint = MCPServer.shared.localEndpoint else { return done() }
             let d = MCPDraft.open(model.project, model: model)
             d.playhead = pointers.playhead
             draft = d
             status = "\(kind.name) is thinking"
             // The thinking show, driven by its tool calls (see MCPHandler).
             MagicThinking.begin(model: model, name: kind.name, color: MCPTools.color(for: kind.name))
+            runDetail = modelLabel(for: kind)
             launch(kind, cli, url: "\(endpoint)?draft=\(d.token)", brief: Self.brief(request: request, project: model.project, pointers: pointers))
         }
     }
@@ -634,7 +635,7 @@ final class MagicAgent: ObservableObject {
         stopped = true
         ready = nil
         process?.terminate()
-        if process == nil, running { done() }
+        if running, draft == nil { done() }
     }
 
     private func done() {
@@ -660,7 +661,13 @@ final class MagicAgent: ObservableObject {
 
     /// Signed in already, or signs in now (once, in the browser) if the person wants to.
     private func signIn(_ kind: Kind, _ cli: URL) async -> Bool {
-        if await signedIn(kind, cli) { return true }
+        let runID = MagicShow.runID
+        let authenticated = await signedIn(kind, cli)
+        guard runID == MagicShow.runID, !stopped else { return false }
+        if authenticated {
+            if kind == .gemini { await refreshModels() }
+            return true
+        }
         let ask = EditroomAlert()
         ask.messageText = "Sign in to \(kind.name)"
         ask.informativeText = switch kind {
@@ -674,11 +681,19 @@ final class MagicAgent: ObservableObject {
         ask.addButton(withTitle: "Sign In")
         ask.addButton(withTitle: "Cancel")
         guard ask.runModal() == .alertFirstButtonReturn else { return false }
+        return await login(kind, cli)
+    }
+
+    /// Both first sign-in and an expired session need a fresh model list before launching.
+    private func login(_ kind: Kind, _ cli: URL) async -> Bool {
+        let runID = MagicShow.runID
         status = "Signing in to \(kind.name)"
-        let out = await run(cli, kind == .claude ? ["auth", "login", "--claudeai"] : ["login"])
-        guard !stopped else { return false }
-        if await signedIn(kind, cli) {
-            if kind == .gemini { refreshModels(force: true) }
+        let out = await run(cli, kind == .claude ? ["auth", "login", "--claudeai"] : ["login"]).output
+        guard runID == MagicShow.runID, !stopped else { return false }
+        let success = await signedIn(kind, cli)
+        guard runID == MagicShow.runID, !stopped else { return false }
+        if success {
+            if kind == .gemini { await refreshModels(force: true) }
             return true
         }
         alert("\(kind.name) isn't signed in", out.isEmpty ? "Signing in didn't finish." : String(out.prefix(600)))
@@ -688,36 +703,21 @@ final class MagicAgent: ObservableObject {
     private func signedIn(_ kind: Kind, _ cli: URL) async -> Bool {
         switch kind {
         case .claude:
-            let out = await run(cli, ["auth", "status", "--json"])
+            let out = await run(cli, ["auth", "status", "--json"]).output
             guard let data = out.data(using: .utf8), let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
             return json["loggedIn"] as? Bool ?? false
         case .chatgpt:
-            let out = await run(cli, ["login", "status"])
+            let out = await run(cli, ["login", "status"]).output
             return out.localizedCaseInsensitiveContains("logged in") && !out.localizedCaseInsensitiveContains("not logged in")
         case .gemini:
-            let statusOut = await run(cli, ["login", "--status"])
-            if statusOut.localizedCaseInsensitiveContains("signed in") && !statusOut.localizedCaseInsensitiveContains("not signed in") {
-                return true
-            }
-            let out = await run(cli, ["models"])
-            if !out.localizedCaseInsensitiveContains("not signed in") {
-                let parsed = Self.parseAntigravityModels(out)
-                if !parsed.isEmpty {
-                    if antigravityModels != parsed {
-                        antigravityModels = parsed
-                        if let data = try? JSONEncoder().encode(parsed) {
-                            UserDefaults.standard.set(data, forKey: Self.antigravityModelsCacheKey)
-                        }
-                    }
-                    return true
-                }
-            }
-            return false
+            // agy login --status exits with 0 for a signed-in account, 1 otherwise.
+            let result = await run(cli, ["login", "--status"])
+            return result.status == 0
         }
     }
 
     /// Runs a program to the end (stoppable) and returns what it printed.
-    private func run(_ cli: URL, _ args: [String]) async -> String {
+    private func run(_ cli: URL, _ args: [String]) async -> (status: Int32, output: String) {
         let p = Process()
         p.executableURL = cli
         p.arguments = args
@@ -725,7 +725,7 @@ final class MagicAgent: ObservableObject {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        do { try p.run() } catch { return error.localizedDescription }
+        do { try p.run() } catch { return (-1, error.localizedDescription) }
         process = p
         let data = await Task.detached { () -> Data in
             let d = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -733,7 +733,7 @@ final class MagicAgent: ObservableObject {
             return d
         }.value
         if process === p { process = nil }
-        return String(data: data, encoding: .utf8) ?? ""
+        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
     private static var environment: [String: String] {
@@ -973,7 +973,7 @@ final class MagicAgent: ObservableObject {
     static func signInExpired(_ text: String) -> Bool {
         let t = text.lowercased()
         return t.contains("401") || t.contains("oauth") || t.contains("authenticat") || t.contains("/login")
-            || t.contains("not logged in") || t.contains("unauthorized") || t.contains("token has expired") || t.contains("refresh token")
+            || t.contains("not logged in") || t.contains("not signed in") || t.contains("unauthorized") || t.contains("token has expired") || t.contains("refresh token")
     }
 
     /// Signs in again, in the browser, with the same program Magic runs, and asks again.
@@ -993,17 +993,16 @@ final class MagicAgent: ObservableObject {
         guard ask.runModal() == .alertFirstButtonReturn,
               let cli = kind.cli else { return }
         let retry = lastRun
+        let runID = MagicShow.runID
         running = true
         stopped = false
-        status = "Signing in to \(kind.name)"
         Task {
-            let out = await run(cli, kind == .claude ? ["auth", "login", "--claudeai"] : ["login"])
+            guard runID == MagicShow.runID else { return }
+            let success = await login(kind, cli)
+            guard runID == MagicShow.runID else { return }
             running = false
             status = nil
-            guard !stopped else { return }
-            guard await signedIn(kind, cli) else {
-                return alert("\(kind.name) isn't signed in", out.isEmpty ? "Signing in didn't finish." : String(out.prefix(600)))
-            }
+            guard success else { return }
             log("MAGIC AI signed in again; asking again")
             if let retry, retry.kind == kind, let model {
                 start(request: retry.request, with: kind, model: model, pointers: retry.pointers)

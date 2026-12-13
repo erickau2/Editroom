@@ -11,11 +11,14 @@ struct MagicPopover: View {
     @ObservedObject var server = MCPServer.shared
     let close: () -> Void
 
-    /// What they're typing: kept on MagicAgent, so closing the popover to look around doesn't lose it.
+    /// Closing the popover to look around keeps the draft in this project.
     private var request: String {
-        get { ai.prompt }
-        nonmutating set { ai.prompt = newValue }
+        get { model.magicPrompt }
+        nonmutating set { model.magicPrompt = newValue }
     }
+
+    // Local routes the whole prompt to one operation and can target the selection instead of a marker.
+    private var hasReview: Bool { Marker.reviewRange(in: request) != nil }
 
     private var hasEdit: Bool { model.project.clips.contains { $0.kind != .audio } }
 
@@ -35,9 +38,9 @@ struct MagicPopover: View {
         .background(Theme.panel)
         .onAppear {
             connections.refresh()
-            ai.refreshModels()
             if !ai.shownTabs.contains(ai.tab), let first = ai.shownTabs.first { ai.tab = first }
         }
+        .task(id: ai.connected(.gemini)) { await ai.refreshModels() }
     }
 
     // MARK: What the tab shows
@@ -91,7 +94,7 @@ struct MagicPopover: View {
                     }
                 }
             } else {
-                PromptForm(model: model, ai: ai, kind: kind, request: $ai.prompt, hasEdit: hasEdit) { go(kind) }
+                PromptForm(model: model, ai: ai, kind: kind, request: $model.magicPrompt, hasEdit: hasEdit) { go(kind) }
             }
         } else {
             // Laid out like the AI tabs, with ideas Local can do.
@@ -111,9 +114,16 @@ struct MagicPopover: View {
                     }
                 }
                 .padding(.bottom, 8)
-                if LocalBrain.available {
+                if hasReview {
+                    Text("Choose Claude, ChatGPT or Antigravity below to apply notes at their marked times.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.textDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, 8)
+                }
+                if LocalBrain.available || hasReview {
                     // Apple's on-device model reads the request into settings Local follows.
-                    PromptBox(model: model, text: $ai.prompt,
+                    PromptBox(model: model, text: $model.magicPrompt,
                               placeholder: hasEdit
                                 ? "Describe what to change (length, pace, look, music, vertical), or leave this empty to improve the edit."
                                 : "Describe the video you want (length, pace, look, music, vertical), or leave this empty for the best cut.",
@@ -133,8 +143,14 @@ struct MagicPopover: View {
                         PlanNote(text: "Apple Intelligence, on this Mac")
                     }
                     Spacer()
-                    PillButton(title: "Make it", prominent: true, action: goLocal)
-                        // Return in the box sends (it's the box's, so the @ list can use it).
+                    if hasReview {
+                        PillButton(title: "Remove notes", prominent: false) {
+                            request = Marker.replacingReview(in: request, with: "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    } else {
+                        PillButton(title: "Make it", prominent: true, action: goLocal)
+                    }
                 }
             }
         }
@@ -164,6 +180,7 @@ struct MagicPopover: View {
     }
 
     private func goLocal() {
+        guard !hasReview else { return }
         close()
         let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
         request = ""
@@ -948,8 +965,9 @@ private struct AIChip: View {
     private func modelsMenu(_ tab: MagicAgent.Tab, _ kind: MagicAgent.Kind) -> NSMenu {
         let models = NSMenu()
         models.autoenablesItems = false
+        let selected = ai.model(for: kind)
         for m in ai.models(for: kind) {
-            models.addItem(ActionItem(m.name, checked: ai.tab == tab && ai.model(for: kind) == m.id) {
+            models.addItem(ActionItem(m.name, checked: ai.tab == tab && selected == m.id) {
                 // Keep the effort if the new model has it.
                 let e = ai.effort(for: kind)
                 ai.setModel(m.id, effort: m.efforts.contains(e) ? e : m.defaultEffort, for: kind)
@@ -1019,7 +1037,8 @@ private struct EffortChip: View {
     let kind: MagicAgent.Kind
 
     var body: some View {
-        let efforts = ai.models(for: kind).first { $0.id == ai.model(for: kind) }?.efforts ?? []
+        let id = ai.model(for: kind)
+        let efforts = ai.models(for: kind).first { $0.id == id }?.efforts ?? []
         if !efforts.isEmpty {
             Menu {
                 Picker("Effort", selection: Binding(

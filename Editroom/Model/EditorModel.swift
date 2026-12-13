@@ -616,7 +616,7 @@ final class EditorModel: ObservableObject {
                         try? await Task.sleep(nanoseconds: 2_500_000_000)
                         MagicAgent.shared.asking = false
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        FileHandle.standardError.write("MAGIC REOPEN kept \"\(MagicAgent.shared.prompt)\"\n".data(using: .utf8)!)
+                        FileHandle.standardError.write("MAGIC REOPEN kept \"\(self.magicPrompt)\"\n".data(using: .utf8)!)
                         MagicAgent.shared.asking = true
                     }
                 }
@@ -1946,6 +1946,9 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Keep unsent text and marker notes with their project, including while switching tabs.
+    @Published var magicPrompt = ""
+
     /// Prompts sent with Magic in this project, newest first.
     var magicHistory: [MagicHistory.Entry] { project.magicHistory ?? [] }
 
@@ -3223,6 +3226,7 @@ final class EditorModel: ObservableObject {
     func load(_ p: Project, url: URL?, offerLocate: Bool = false) {
         // Something's open now: what was open last time isn't reopened over it.
         needsRestore = false
+        magicPrompt = ""
         if isPlaying { pause() }
         commitLive()
         undoStack.removeAll()

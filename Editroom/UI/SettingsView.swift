@@ -676,9 +676,9 @@ private struct MagicSettings: View {
           .padding(.horizontal, 24)
           .padding(.vertical, 16)
         }
-        .onAppear {
-            connect.refresh()
-            ai.refreshModels()
+        .onAppear { connect.refresh() }
+        .task(id: magicEnabled && ai.connected(.gemini)) {
+            if magicEnabled { await ai.refreshModels() }
         }
         // Back from Claude or ChatGPT: see what changed.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
