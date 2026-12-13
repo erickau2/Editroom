@@ -613,7 +613,7 @@ private struct MagicSettings: View {
                     SectionLabel(text: "Magic")
                     VStack(spacing: 0) {
                         ToggleRow(title: "Enable Magic",
-                                  note: "Magic makes an edit for you: a quick cut on this Mac, or one Claude, ChatGPT or Gemini works out from what you ask. Off hides the Magic button.",
+                                  note: "Magic makes an edit for you: a quick cut on this Mac, or one Claude, ChatGPT or Antigravity works out from what you ask. Off hides the Magic button.",
                                   isOn: $magicEnabled, boxed: false)
                         Divider().overlay(Theme.stroke)
                         ToggleRow(title: "Show Magic at work",
@@ -676,7 +676,10 @@ private struct MagicSettings: View {
           .padding(.horizontal, 24)
           .padding(.vertical, 16)
         }
-        .onAppear { connect.refresh() }
+        .onAppear {
+            connect.refresh()
+            ai.refreshModels()
+        }
         // Back from Claude or ChatGPT: see what changed.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             connect.refresh()

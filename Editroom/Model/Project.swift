@@ -658,6 +658,27 @@ struct Marker: Codable, Hashable, Identifiable {
     var time: Double
     var name: String
     var tint: Tint = .yellow
+    var remark: String?
+    var resolved: Bool?
+
+    var reviewText: String { (remark ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    mutating func editRemark(_ text: String) {
+        remark = text.isEmpty ? nil : text
+        if reviewText.isEmpty { resolved = nil }
+    }
+
+    /// Times belong to the original timeline, even when a request includes ripple edits.
+    static func reviewPrompt(for markers: [Marker], excluding skipped: Set<UUID>) -> String? {
+        let notes = markers.filter { !$0.reviewText.isEmpty && $0.resolved != true && !skipped.contains($0.id) }
+            .sorted { $0.time < $1.time }
+        guard !notes.isEmpty else { return nil }
+        let lines = notes.enumerated().map { index, marker in
+            "\(index + 1). [\(Timecode.simple(marker.time))] \(marker.reviewText)"
+        }
+        return (["Apply these review notes at the original timeline timestamps. Make duration-changing edits from latest to earliest."] + lines)
+            .joined(separator: "\n")
+    }
 }
 
 extension Project {

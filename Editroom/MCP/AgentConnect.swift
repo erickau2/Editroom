@@ -97,7 +97,7 @@ final class AgentConnect: ObservableObject {
             return claudeCLI == nil ? .missing : .ready
         case .antigravity:
             if antigravityConnected { return .connected }
-            return Self.appURL(Self.antigravityBundleID) == nil ? .missing : .ready
+            return (Self.appURL(Self.antigravityBundleID) == nil && antigravityCLI == nil) ? .missing : .ready
         }
     }
 

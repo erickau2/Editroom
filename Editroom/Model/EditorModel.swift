@@ -1211,6 +1211,7 @@ final class EditorModel: ObservableObject {
         }
         let m = Marker(time: t, name: "Marker \((project.markers?.count ?? 0) + 1)")
         mutate { p in p.markers = (p.markers ?? []) + [m] }
+        if !isPlaying { editingMarker = m.id }
     }
 
     func updateMarker(_ id: UUID, _ change: (inout Marker) -> Void) {
@@ -1239,6 +1240,13 @@ final class EditorModel: ObservableObject {
     func setRangeEdgeLive(isIn: Bool, to t: Double) {
         live(autoCommit: false) { p in
             if isIn { p.inPoint = t } else { p.outPoint = t }
+        }
+    }
+
+    func editRemark(_ id: UUID, text: String) {
+        live { p in
+            guard let i = p.markers?.firstIndex(where: { $0.id == id }) else { return }
+            p.markers![i].editRemark(text)
         }
     }
 

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import AVFoundation
+import VideoToolbox
 
 /// Headless engine check: `Editroom --selftest <mediaDir> <outDir>`.
 /// Imports every file in mediaDir, builds a small multi-track edit, and exports MP4 + WAV.
@@ -8,6 +9,26 @@ import AVFoundation
 enum SelfTest {
     nonisolated static func runIfRequested() {
         let args = CommandLine.arguments
+        if args.contains("--magic-models-test") {
+            Task { @MainActor in
+                let ok = testMagicModels()
+                exit(ok ? 0 : 1)
+            }
+            return
+        }
+        if args.contains("--review-notes-test") {
+            Task { @MainActor in
+                do {
+                    try reviewNotes()
+                    log("REVIEW NOTES OK")
+                    exit(0)
+                } catch {
+                    log("REVIEW NOTES FAIL \(error)")
+                    exit(1)
+                }
+            }
+            return
+        }
         // `--bench <dir>`: how fast the preview pipeline makes frames from the 4K clips in a folder.
         if let i = args.firstIndex(of: "--bench"), args.count > i + 1 {
             let dir = URL(fileURLWithPath: args[i + 1])
@@ -246,6 +267,32 @@ enum SelfTest {
                            frames, Int(size.width), Int(size.height), secs, Double(frames) / secs, p.fps))
             }
         }
+    }
+
+    static func reviewNotes() throws {
+        let first = Marker(time: 2.25, name: "A", remark: "  放大  ")
+        let last = Marker(time: 63, name: "A", remark: "Fade out")
+        let skipped = Marker(time: 4, name: "Skip", remark: "Not selected")
+        let done = Marker(time: 5, name: "Done", remark: "Done", resolved: true)
+        let blank = Marker(time: 1, name: "Blank", remark: "  \n")
+        let legacy = Marker(time: 0, name: "Old")
+        var project = Project()
+        project.markers = [last, skipped, done, first, blank, legacy]
+        let data = try JSONEncoder().encode(SavedDocument(project: project))
+        let restored = try JSONDecoder().decode(SavedDocument.self, from: data).project
+        guard restored.markers == project.markers,
+              let batch = Marker.reviewPrompt(for: restored.markers ?? [], excluding: [skipped.id]),
+              batch.components(separatedBy: "\n").dropFirst() == ["1. [0:02.25] 放大", "2. [1:03.00] Fade out"],
+              Marker.reviewPrompt(for: [done, blank, skipped, legacy], excluding: [skipped.id]) == nil
+        else { throw CocoaError(.coderInvalidValue) }
+        var cleared = done
+        cleared.editRemark("")
+        let ai = MagicAgent.shared
+        ai.prompt = "Keep music"
+        ai.prepareReview(batch)
+        ai.prepareReview("Updated")
+        guard cleared.remark == nil, cleared.resolved == nil, ai.prompt == "Keep music\n\nUpdated"
+        else { throw CocoaError(.coderInvalidValue) }
     }
 
     static func log(_ s: String) {
@@ -3371,6 +3418,9 @@ enum SelfTest {
                        spread(plain), spread(a), spread(dark), mean(plain), mean(a), clump, (a == again).description, (a != b).description, maskOK.description))
             ok = ok && good
         }
+        // Dynamic model discovery: Codex reads every visible model from models_cache.json in priority order;
+        // Antigravity groups effort suffixes from `agy models` and keeps standalone models without effort.
+        ok = ok && testMagicModels()
         // Downloading music for an agent: audio is kept (with its source noted), anything else refused.
         do {
             let folder = outDir.appendingPathComponent("download-test", isDirectory: true)
@@ -3911,5 +3961,62 @@ enum SelfTest {
         ok = captionStyle() && ok
         ok = await alphaCheck(outDir) && ok
         log(ok ? "SELFTEST OK" : "SELFTEST FAIL")
+    }
+
+    /// Checks dynamic Codex (`models_cache.json`) and Antigravity (`agy models`) parsing, plus live Codex reading.
+    private static func testMagicModels() -> Bool {
+        let codexJSON = Data("""
+        {
+          "models": [
+            {
+              "slug": "gpt-6.2-sol",
+              "display_name": "GPT-6.2-Sol",
+              "visibility": "list",
+              "priority": 2,
+              "default_reasoning_level": "medium",
+              "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "ultra"}]
+            },
+            {
+              "slug": "gpt-hidden",
+              "display_name": "Hidden",
+              "visibility": "hide",
+              "priority": 0
+            },
+            {
+              "slug": "gpt-6.3-astra",
+              "display_name": "GPT-6.3-Astra",
+              "visibility": "list",
+              "priority": 1,
+              "default_reasoning_level": "low",
+              "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "xhigh"}, {"effort": "ultra"}, {"effort": "persistent"}]
+            }
+          ]
+        }
+        """.utf8)
+        let codex = MagicAgent.parseCodexModels(from: codexJSON)
+        let codexOK = codex.map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol"]
+            && codex.first?.name == "GPT-6.3-Astra"
+            && codex.first?.efforts == ["low", "high", "xhigh"]
+            && codex.first?.defaultEffort == "low"
+
+        let agyOutput = """
+        Fetching available models...
+        gemini-4-neon-high\tGemini 4 Neon (High)
+        gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+        gemini-4-neon-low\tGemini 4 Neon (Low)
+        gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+        claude-opus-5-5-high  Claude Opus 5.5 (High)
+        claude-opus-5-5-medium  Claude Opus 5.5 (Medium)
+        """
+        let agy = MagicAgent.parseAntigravityModels(agyOutput)
+        let agyOK = agy.map(\.id) == ["gemini-4-neon", "gemini-pro-orchestrator-neon", "claude-opus-5-5"]
+            && agy[0].name == "Gemini 4 Neon" && agy[0].efforts == ["low", "high", "xhigh"] && agy[0].defaultEffort == "high"
+            && agy[1].name == "Orchestrator (Neon)" && agy[1].efforts.isEmpty && agy[1].defaultEffort.isEmpty
+            && agy[2].name == "Claude Opus 5.5" && agy[2].efforts == ["medium", "high"] && agy[2].defaultEffort == "medium"
+
+        let nameOK = MagicAgent.Kind.gemini.name == "Antigravity"
+        let good = codexOK && agyOK && nameOK
+        log("MAGIC MODELS \(good ? "OK" : "FAIL") codex=\(codexOK) agy=\(agyOK) name=\(nameOK)")
+        return good
     }
 }
