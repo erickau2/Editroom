@@ -5,7 +5,7 @@
 # Needs, all kept out of this repository:
 #   - a "Developer ID Application" certificate in the login keychain
 #   - notarization credentials saved once with:
-#       xcrun notarytool store-credentials "editroom-notary" --apple-id "…" --team-id 3E4X3B9Z9T
+#       xcrun notarytool store-credentials "editroom-notary" --apple-id "…" --team-id 3LX347744U
 #   - create-dmg (brew install create-dmg)
 # Raise MARKETING_VERSION and CURRENT_PROJECT_VERSION in the project before each release: Sparkle compares the build number.
 # The DMG window background is scripts/dmg/background.png (600 × 380) and background@2x.png (1200 × 760).
@@ -13,7 +13,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP=Editroom
-TEAM=3E4X3B9Z9T
+TEAM=3LX347744U
 IDENTITY="Developer ID Application"
 NOTARY_PROFILE=editroom-notary
 # Built outside Dropbox: the extended attributes it adds to files make code signing fail.
@@ -35,7 +35,7 @@ xcodebuild archive -quiet \
   -project "$PROJECT_DIR/$APP.xcodeproj" -scheme "$APP" -configuration Release \
   -destination "generic/platform=macOS" \
   -archivePath "$WORK/$APP.xcarchive" -derivedDataPath "$WORK/DerivedData" \
-  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" DEVELOPMENT_TEAM="$TEAM"
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" DEVELOPMENT_TEAM="$TEAM" ENABLE_HARDENED_RUNTIME=YES
 
 echo "==> Exporting, signed with Developer ID"
 xcodebuild -exportArchive -quiet \

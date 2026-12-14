@@ -12,7 +12,9 @@ Because it's open source, you can download the Xcode project and add, remove, or
 
 ## Installation
 
-Download the latest release from [GitHub Releases](https://github.com/robbietilton/Editroom/releases/latest), open the DMG and drag Editroom to Applications. Editroom checks for updates itself (Editroom › Check for Updates…).
+Download the latest release from [GitHub Releases](https://github.com/erickau2/Editroom/releases/latest), open the DMG and drag Editroom to Applications. Editroom checks for updates itself (Editroom › Check for Updates…).
+
+> This fork (`erickau2/Editroom`) branches from upstream [`robbietilton/Editroom`](https://github.com/robbietilton/Editroom) at `v1.3.7`.
 
 ## Features
 

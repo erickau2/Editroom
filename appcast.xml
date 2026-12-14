@@ -8,14 +8,14 @@
       <sparkle:version>38</sparkle:version>
       <sparkle:shortVersionString>1.3.7</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <link>https://github.com/robbietilton/Editroom/releases/tag/v1.3.7</link>
+      <link>https://github.com/erickau2/Editroom/releases/tag/v1.3.7</link>
       <changes><![CDATA[Grain: New film grain effect (+ › Grain).
 Blend: New blend modes with hover preview (+ › Blend).
 Grade: Color is now Grade; graded clips show a colour wheel.
 Playback: Fixed playhead flicker when looping without sound.
 Media: Re-importing a missing file brings it back.
 AI agents: No more silent hangs when Editroom is busy; new remove_range tool.]]></changes>
-      <enclosure url="https://github.com/robbietilton/Editroom/releases/download/v1.3.7/Editroom.dmg" sparkle:edSignature="1ktzUKOFsmNATjMqmx1917TgKOlZ0nmuX6OiEEao2qBSmRdnA3Wgu8C7wNqo6xgYpcqV8CHG2rlP5ceak79MCQ==" length="13899894" type="application/octet-stream"/>
+      <enclosure url="https://github.com/erickau2/Editroom/releases/download/v1.3.7/Editroom.dmg" sparkle:edSignature="1ktzUKOFsmNATjMqmx1917TgKOlZ0nmuX6OiEEao2qBSmRdnA3Wgu8C7wNqo6xgYpcqV8CHG2rlP5ceak79MCQ==" length="13899894" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>

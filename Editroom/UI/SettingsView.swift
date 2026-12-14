@@ -920,7 +920,7 @@ private struct UpdateSettings: View {
                             .foregroundStyle(Theme.textDim)
                             .fixedSize(horizontal: false, vertical: true)
                         PillButton(title: "View GitHub Releases", prominent: false) {
-                            NSWorkspace.shared.open(URL(string: "https://github.com/robbietilton/Editroom/releases")!)
+                            NSWorkspace.shared.open(URL(string: "https://github.com/erickau2/Editroom/releases")!)
                         }
                     }
                 }
