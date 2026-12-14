@@ -1814,7 +1814,8 @@ final class TimelineCanvas: NSView {
     ] }
 
     private func markerLabel(_ m: Marker) -> NSAttributedString {
-        NSAttributedString(string: m.name, attributes: Self.markerAttrs)
+        let badge = m.reviewText.isEmpty ? "" : (m.resolved == true ? "✓ " : "● ")
+        return NSAttributedString(string: badge + m.name, attributes: Self.markerAttrs)
     }
 
     /// The marker whose flag or name is under a point on the ruler (the last drawn wins).
@@ -2362,8 +2363,12 @@ extension TimelineCanvas: NSPopoverDelegate {
 struct MarkerPanel: View {
     @ObservedObject var model: EditorModel
     let id: UUID
-    @State private var name = ""
     @FocusState private var nameFocused: Bool
+    @FocusState private var remarkFocused: Bool
+    @State private var skipped: Set<UUID> = []
+    @AppStorage("magicEnabled") private var magicEnabled = true
+    @ObservedObject private var ai = MagicAgent.shared
+    @ObservedObject private var magic = MagicState.shared
 
     private var marker: Marker? { model.project.markers?.first { $0.id == id } }
 
@@ -2378,7 +2383,8 @@ struct MarkerPanel: View {
                         .foregroundStyle(Theme.textFaint)
                 }
             }
-            TextField("Name", text: $name)
+            TextField("Name", text: Binding(get: { marker?.name ?? "" },
+                                            set: { model.renameMarker(id, to: $0) }))
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(Theme.text)
@@ -2389,10 +2395,23 @@ struct MarkerPanel: View {
                     .strokeBorder(nameFocused ? Theme.text.opacity(0.85) : Theme.stroke, lineWidth: 1))
                 .focused($nameFocused)
                 .onSubmit { model.editingMarker = nil }
-                .onChange(of: name) { _, new in
-                    guard new != marker?.name else { return }
-                    model.renameMarker(id, to: new)
-                }
+            TextField("Add a review note…", text: Binding(get: { marker?.remark ?? "" },
+                set: { model.editRemark(id, text: $0) }), axis: .vertical)
+                .lineLimit(2...5)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.text)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Theme.bg))
+                .focused($remarkFocused)
+                .accessibilityLabel("Review note")
+            if let marker, !marker.reviewText.isEmpty {
+                Toggle("Resolved", isOn: Binding(get: { marker.resolved == true }, set: { done in
+                    model.updateMarker(id) { $0.resolved = done }
+                }))
+                .toggleStyle(.checkbox)
+                .font(.system(size: 12))
+            }
             HStack(spacing: 9) {
                 ForEach(Marker.Tint.allCases, id: \.self) { tint in
                     let on = marker?.tint == tint
@@ -2414,26 +2433,62 @@ struct MarkerPanel: View {
                 .help("Delete Marker")
             }
             let all = model.project.markerList
-            if all.count > 1 {
+            let notes = all.filter { !$0.reviewText.isEmpty }
+            if all.count > 1 || !notes.isEmpty {
                 Rectangle().fill(Theme.stroke).frame(height: 1)
+                if !notes.isEmpty {
+                    Text("REVIEW NOTES").font(Theme.label()).tracking(1.2).foregroundStyle(Theme.textFaint)
+                }
                 ScrollView(showsIndicators: all.count > 7) {
                     VStack(spacing: 2) {
                         ForEach(all) { m in
-                            MarkerRow(marker: m, fps: model.project.fps, current: m.id == id) {
-                                model.seek(to: m.time)
-                                model.editingMarker = m.id
+                            HStack(spacing: 4) {
+                                if !m.reviewText.isEmpty && m.resolved != true {
+                                    Toggle("Include in Magic", isOn: Binding(get: { !skipped.contains(m.id) }, set: { include in
+                                        if include { skipped.remove(m.id) } else { skipped.insert(m.id) }
+                                    }))
+                                    .toggleStyle(.checkbox).labelsHidden()
+                                    .accessibilityLabel("Include \(m.reviewText) in Magic")
+                                }
+                                MarkerRow(marker: m, fps: model.project.fps, current: m.id == id) {
+                                    model.commitLive()
+                                    model.seek(to: m.time)
+                                    model.editingMarker = m.id
+                                }
                             }
                         }
                     }
                 }
                 .frame(height: min(CGFloat(all.count) * 28, 196))
+                if !notes.isEmpty && magicEnabled {
+                    let count = notes.filter { $0.resolved != true && !skipped.contains($0.id) }.count
+                    Button { send(all) } label: {
+                        Label("Send to Magic (\(count))", systemImage: "wand.and.sparkles")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(count == 0 || ai.running || magic.busy || magic.stage != nil || model.project.clips.isEmpty)
+                    .help("Review the selected notes in Magic before sending.")
+                }
             }
         }
         .padding(14)
-        .frame(width: 270)
+        .frame(width: 330)
         .background(Theme.panel)
-        .onAppear { name = marker?.name ?? ""; nameFocused = true }
-        .onChange(of: id) { _, _ in name = marker?.name ?? "" }
+        .onAppear { remarkFocused = true }
+        .onDisappear { model.commitLive() }
+    }
+
+    private func send(_ markers: [Marker]) {
+        guard let prompt = Marker.reviewPrompt(for: markers, excluding: skipped) else { return }
+        model.magicPrompt = Marker.replacingReview(in: model.magicPrompt, with: prompt)
+        model.editingMarker = nil
+        // Let the marker popover return focus before presenting the Magic prompt.
+        DispatchQueue.main.async {
+            AgentConnect.shared.refresh()
+            ai.note = nil
+            ai.asking = true
+        }
     }
 }
 
@@ -2448,7 +2503,9 @@ private struct MarkerRow: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Circle().fill(Color(hex: marker.tint.hex)).frame(width: 7, height: 7)
-                Text(marker.name).font(.system(size: 12)).foregroundStyle(current ? Theme.text : Theme.textDim).lineLimit(1)
+                Text(marker.reviewText.isEmpty ? marker.name : marker.reviewText)
+                    .strikethrough(marker.resolved == true)
+                    .font(.system(size: 12)).foregroundStyle(current ? Theme.text : Theme.textDim).lineLimit(1)
                 Spacer()
                 Text(Timecode.string(marker.time, fps: fps))
                     .font(.system(size: 10.5, design: .monospaced))

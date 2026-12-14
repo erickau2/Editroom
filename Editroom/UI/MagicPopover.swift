@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The Magic button's popover. The chip under the prompt picks Claude, ChatGPT, Gemini or Local and the model.
+/// The Magic button's popover. The chip under the prompt picks Claude, ChatGPT, Antigravity or Local and the model.
 /// An AI that's ready shows the prompt; one that isn't walks through connecting it right here, and once it's
 /// connected the prompt shows. Disconnecting lives in Settings › Magic.
 struct MagicPopover: View {
@@ -11,11 +11,14 @@ struct MagicPopover: View {
     @ObservedObject var server = MCPServer.shared
     let close: () -> Void
 
-    /// What they're typing: kept on MagicAgent, so closing the popover to look around doesn't lose it.
+    /// Closing the popover to look around keeps the draft in this project.
     private var request: String {
-        get { ai.prompt }
-        nonmutating set { ai.prompt = newValue }
+        get { model.magicPrompt }
+        nonmutating set { model.magicPrompt = newValue }
     }
+
+    // Local routes the whole prompt to one operation and can target the selection instead of a marker.
+    private var hasReview: Bool { Marker.reviewRange(in: request) != nil }
 
     private var hasEdit: Bool { model.project.clips.contains { $0.kind != .audio } }
 
@@ -37,6 +40,7 @@ struct MagicPopover: View {
             connections.refresh()
             if !ai.shownTabs.contains(ai.tab), let first = ai.shownTabs.first { ai.tab = first }
         }
+        .task(id: ai.connected(.gemini)) { await ai.refreshModels() }
     }
 
     // MARK: What the tab shows
@@ -46,7 +50,7 @@ struct MagicPopover: View {
             if !ai.installed(kind) {
                 Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Get the \(kind.app.title) app",
                          text: kind == .claude ? "Claude edits for you through the Claude app on this Mac. Install it, then come back to connect."
-                             : kind == .gemini ? "Gemini edits for you through Google's Antigravity app on this Mac. Install it, then come back to connect."
+                             : kind == .gemini ? "Antigravity edits for you through Google's Antigravity app or CLI on this Mac. Install it, then come back to connect."
                              : "ChatGPT edits for you through the ChatGPT app on this Mac. Install it, then come back to connect.") {
                     PillButton(title: "Download \(kind.app.title)", prominent: true) {
                         if let url = (kind == .claude ? AgentApp.claude : kind.app).download { NSWorkspace.shared.open(url) }
@@ -63,7 +67,7 @@ struct MagicPopover: View {
             } else if !ai.connected(kind) {
                 Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Connect \(kind.name)",
                          text: kind == .claude ? "Let Claude edit for you, with your Claude plan. Nothing is shared until you ask it to make an edit."
-                             : kind == .gemini ? "Let Gemini edit for you, with your Google plan. It works through Antigravity on this Mac."
+                             : kind == .gemini ? "Let Antigravity edit for you, with your Google plan. Nothing is shared until you ask it to make an edit."
                              : "Let ChatGPT edit for you, with your ChatGPT plan. Nothing is shared until you ask it to make an edit.") {
                     PillButton(title: "Connect", prominent: true) { connect(kind) }
                 }
@@ -73,7 +77,7 @@ struct MagicPopover: View {
             } else if !ai.runnable(kind), kind == .gemini {
                 // Connected, but Magic runs Antigravity's CLI, which is a separate install from Google.
                 Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Get the Antigravity CLI",
-                         text: "Magic runs Gemini with Antigravity's command-line agent and your Antigravity sign-in. Install it once, then come back.") {
+                         text: "Magic runs Antigravity with the agy command-line agent. Install it once, then come back.") {
                     PillButton(title: "Get the Antigravity CLI", prominent: true) {
                         if let url = URL(string: "https://antigravity.google/product/antigravity-cli") { NSWorkspace.shared.open(url) }
                     }
@@ -90,7 +94,7 @@ struct MagicPopover: View {
                     }
                 }
             } else {
-                PromptForm(model: model, ai: ai, kind: kind, request: $ai.prompt, hasEdit: hasEdit) { go(kind) }
+                PromptForm(model: model, ai: ai, kind: kind, request: $model.magicPrompt, hasEdit: hasEdit) { go(kind) }
             }
         } else {
             // Laid out like the AI tabs, with ideas Local can do.
@@ -110,9 +114,16 @@ struct MagicPopover: View {
                     }
                 }
                 .padding(.bottom, 8)
-                if LocalBrain.available {
+                if hasReview {
+                    Text("Choose Claude, ChatGPT or Antigravity below to apply notes at their marked times.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.textDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, 8)
+                }
+                if LocalBrain.available || hasReview {
                     // Apple's on-device model reads the request into settings Local follows.
-                    PromptBox(model: model, text: $ai.prompt,
+                    PromptBox(model: model, text: $model.magicPrompt,
                               placeholder: hasEdit
                                 ? "Describe what to change (length, pace, look, music, vertical), or leave this empty to improve the edit."
                                 : "Describe the video you want (length, pace, look, music, vertical), or leave this empty for the best cut.",
@@ -132,8 +143,14 @@ struct MagicPopover: View {
                         PlanNote(text: "Apple Intelligence, on this Mac")
                     }
                     Spacer()
-                    PillButton(title: "Make it", prominent: true, action: goLocal)
-                        // Return in the box sends (it's the box's, so the @ list can use it).
+                    if hasReview {
+                        PillButton(title: "Remove notes", prominent: false) {
+                            request = Marker.replacingReview(in: request, with: "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    } else {
+                        PillButton(title: "Make it", prominent: true, action: goLocal)
+                    }
                 }
             }
         }
@@ -163,6 +180,7 @@ struct MagicPopover: View {
     }
 
     private func goLocal() {
+        guard !hasReview else { return }
         close()
         let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
         request = ""
@@ -333,7 +351,7 @@ private struct PromptForm: View {
                         AIChip(ai: ai)
                         EffortChip(ai: ai, kind: kind)
                     }
-                    PlanNote(text: "Uses your \(kind.name) plan")
+                    PlanNote(text: "Uses your \(kind == .gemini ? "Google" : kind.name) plan")
                 }
                 Spacer()
                 PillButton(title: "Make it", prominent: true, action: go)
@@ -947,8 +965,9 @@ private struct AIChip: View {
     private func modelsMenu(_ tab: MagicAgent.Tab, _ kind: MagicAgent.Kind) -> NSMenu {
         let models = NSMenu()
         models.autoenablesItems = false
+        let selected = ai.model(for: kind)
         for m in ai.models(for: kind) {
-            models.addItem(ActionItem(m.name, checked: ai.tab == tab && ai.model(for: kind) == m.id) {
+            models.addItem(ActionItem(m.name, checked: ai.tab == tab && selected == m.id) {
                 // Keep the effort if the new model has it.
                 let e = ai.effort(for: kind)
                 ai.setModel(m.id, effort: m.efforts.contains(e) ? e : m.defaultEffort, for: kind)
@@ -1018,26 +1037,29 @@ private struct EffortChip: View {
     let kind: MagicAgent.Kind
 
     var body: some View {
-        let efforts = ai.models(for: kind).first { $0.id == ai.model(for: kind) }?.efforts ?? []
-        Menu {
-            Picker("Effort", selection: Binding(
-                get: { ai.effort(for: kind) },
-                set: { ai.setModel(ai.model(for: kind), effort: $0, for: kind) })) {
-                ForEach(efforts, id: \.self) { e in
-                    Text(MagicAgent.effortName(e)).tag(e)
+        let id = ai.model(for: kind)
+        let efforts = ai.models(for: kind).first { $0.id == id }?.efforts ?? []
+        if !efforts.isEmpty {
+            Menu {
+                Picker("Effort", selection: Binding(
+                    get: { ai.effort(for: kind) },
+                    set: { ai.setModel(ai.model(for: kind), effort: $0, for: kind) })) {
+                    ForEach(efforts, id: \.self) { e in
+                        Text(MagicAgent.effortName(e)).tag(e)
+                    }
                 }
+                .pickerStyle(.inline)
+                // No "Effort" heading: the chip says what it is.
+                .labelsHidden()
+            } label: {
+                ChipLabel(symbol: "gauge.with.dots.needle.33percent", title: MagicAgent.effortName(ai.effort(for: kind)))
             }
-            .pickerStyle(.inline)
-            // No "Effort" heading: the chip says what it is.
-            .labelsHidden()
-        } label: {
-            ChipLabel(symbol: "gauge.with.dots.needle.33percent", title: MagicAgent.effortName(ai.effort(for: kind)))
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("How hard \(kind.name) thinks: higher is slower and uses more of your plan")
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("How hard \(kind.name) thinks: higher is slower and uses more of your plan")
     }
 }
 

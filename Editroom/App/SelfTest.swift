@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import AVFoundation
+import VideoToolbox
 
 /// Headless engine check: `Editroom --selftest <mediaDir> <outDir>`.
 /// Imports every file in mediaDir, builds a small multi-track edit, and exports MP4 + WAV.
@@ -8,6 +9,26 @@ import AVFoundation
 enum SelfTest {
     nonisolated static func runIfRequested() {
         let args = CommandLine.arguments
+        if args.contains("--magic-models-test") {
+            Task { @MainActor in
+                let ok = testMagicModels()
+                exit(ok ? 0 : 1)
+            }
+            return
+        }
+        if args.contains("--review-notes-test") {
+            Task { @MainActor in
+                do {
+                    try reviewNotes()
+                    log("REVIEW NOTES OK")
+                    exit(0)
+                } catch {
+                    log("REVIEW NOTES FAIL \(error)")
+                    exit(1)
+                }
+            }
+            return
+        }
         // `--bench <dir>`: how fast the preview pipeline makes frames from the 4K clips in a folder.
         if let i = args.firstIndex(of: "--bench"), args.count > i + 1 {
             let dir = URL(fileURLWithPath: args[i + 1])
@@ -245,6 +266,50 @@ enum SelfTest {
                            a.name, "\(kind)", a.width, a.height, p.fps, layers == 1 ? "alone" : "with a picture-in-picture copy",
                            frames, Int(size.width), Int(size.height), secs, Double(frames) / secs, p.fps))
             }
+        }
+    }
+
+    static func reviewNotes() throws {
+        let first = Marker(time: 2.25, name: "A", remark: "  放大  ")
+        let last = Marker(time: 63, name: "A", remark: "Fade out")
+        let skipped = Marker(time: 4, name: "Skip", remark: "Not selected")
+        let done = Marker(time: 5, name: "Done", remark: "Done", resolved: true)
+        let blank = Marker(time: 1, name: "Blank", remark: "  \n")
+        let legacy = Marker(time: 0, name: "Old")
+        var project = Project()
+        project.markers = [last, skipped, done, first, blank, legacy]
+        let data = try JSONEncoder().encode(SavedDocument(project: project))
+        let restored = try JSONDecoder().decode(SavedDocument.self, from: data).project
+        guard restored.markers == project.markers,
+              let batch = Marker.reviewPrompt(for: restored.markers ?? [], excluding: [skipped.id]),
+              batch.components(separatedBy: "\n").dropFirst().dropLast() == ["1. [0:02.25] 放大", "2. [1:03.00] Fade out"],
+              Marker.reviewPrompt(for: [done, blank, skipped, legacy], excluding: [skipped.id]) == nil
+        else { throw CocoaError(.coderInvalidValue) }
+        var cleared = done
+        cleared.editRemark("")
+        let draft = Marker.replacingReview(in: "Keep music", with: batch) + "\nKeep titles"
+        let revised = Marker.replacingReview(in: draft, with: "Updated")
+        guard cleared.remark == nil, cleared.resolved == nil,
+              revised == "Keep music\n\nUpdated\nKeep titles",
+              Marker.replacingReview(in: "@selected ", with: batch) == batch,
+              Marker.reviewRange(in: batch) != nil, Marker.reviewRange(in: revised) == nil
+        else { throw CocoaError(.coderInvalidValue) }
+
+        // The first frame after a cut must point to the incoming shot, including at fractional frame rates.
+        for fps in [24.0, 30.0, 29.97] {
+            project.fps = fps
+            let cut = 31 / fps
+            let track = project.videoTracks[0].id
+            let a = Clip(trackID: track, kind: .solid, start: 0, duration: cut)
+            let b = Clip(trackID: track, kind: .solid, start: cut, duration: 2)
+            project.clips = [a, b]
+            let marker = Marker(time: cut, name: "Cut", remark: "Zoom in")
+            let ptr = MagicPointers(playhead: 0, selected: [], range: nil)
+            guard let prompt = Marker.reviewPrompt(for: [marker], excluding: []),
+                  let context = MagicAgent.pointing(ptr, request: prompt, project: project),
+                  let timed = context.components(separatedBy: "Times in their request: ").dropFirst().first,
+                  timed.contains(b.id.uuidString), !timed.contains(a.id.uuidString)
+            else { throw CocoaError(.coderInvalidValue) }
         }
     }
 
@@ -986,6 +1051,20 @@ enum SelfTest {
             log("VIEW LIMITS \(pass ? "OK" : "FAIL")")
             ok = ok && pass
         }
+
+        // Keep async checks in smaller functions so the compiler can lower each group independently.
+        ok = await checkRelinkingAndEditing(project: project, media: media, video: video, mediaDir: mediaDir, outDir: outDir) && ok
+        ok = await checkImportsAndTimeline(project: project, media: media, mediaDir: mediaDir, outDir: outDir) && ok
+        ok = await checkEffectsAndColor(media: media, mediaDir: mediaDir, outDir: outDir) && ok
+        ok = await checkSpeechAndPlayback(project: project, media: media, outDir: outDir) && ok
+        ok = await checkMCPTools(project: project, outDir: outDir) && ok
+        ok = await checkConnectionsAndMedia(project: project, mediaDir: mediaDir, outDir: outDir) && ok
+        ok = await checkLocalMagicAndCaptions(project: project, media: media, video: video, outDir: outDir) && ok
+        log(ok ? "SELFTEST OK" : "SELFTEST FAIL")
+    }
+
+    private static func checkRelinkingAndEditing(project: Project, media: MediaStore, video: MediaAsset, mediaDir: URL, outDir: URL) async -> Bool {
+        var ok = true
         // Missing media: a project folder moved as a whole finds its files by relative path, and
         // relinking one file finds the others beside it.
         // It needs two particular files in the media folder; without them it's skipped, not crashed.
@@ -1492,6 +1571,11 @@ enum SelfTest {
             log("LOCAL ZOOM \(good ? "OK" : "FAIL") asks=\(asked) selected=\(selOK) inOutAtPlayhead=\(inOutOK) off=\(offOK)")
             ok = ok && good
         }
+        return ok
+    }
+
+    private static func checkImportsAndTimeline(project: Project, media: MediaStore, mediaDir: URL, outDir: URL) async -> Bool {
+        var ok = true
         // Shown after importing by hand: files picked and scrolled to; a folder's tile picked and scrolled to; an agent's
         // import leaves the panel alone.
         do {
@@ -1730,8 +1814,7 @@ enum SelfTest {
             let addOK = m.project.assets.count == 4 && added != nil
             guard let added, let street = m.project.assets.first(where: { $0.path.hasSuffix("street.mp4") }) else {
                 log("FOLDERS FAIL import=\(importOK) added=false")
-                ok = false
-                return
+                return false
             }
             // Renamed in Finder: the same item, with the new name.
             try? fm.moveItem(at: root.appendingPathComponent("B-roll/street.mp4"), to: root.appendingPathComponent("B-roll/street-2.mp4"))
@@ -1981,6 +2064,11 @@ enum SelfTest {
             log("GAPS+PASTE \(closed && all && pasteOK ? "OK" : "FAIL") gap=\(closed) all=\(all) paste=\(pasteOK)")
             ok = ok && closed && all && pasteOK
         }
+        return ok
+    }
+
+    private static func checkEffectsAndColor(media: MediaStore, mediaDir: URL, outDir: URL) async -> Bool {
+        var ok = true
         // Effects: green screen takes out green (blue when asked), keeps skin; a mask keeps inside (or outside), rounds its
         // corners; a drop shadow falls under the picture; switched off, an effect isn't drawn; older clips still open.
         do {
@@ -2473,6 +2561,11 @@ enum SelfTest {
                 ok = false
             }
         }
+        return ok
+    }
+
+    private static func checkSpeechAndPlayback(project: Project, media: MediaStore, outDir: URL) async -> Bool {
+        var ok = true
         // Speech language: one this Mac can't hear is said (by name), not guessed at in English; one it can is used;
         // Automatic is the Mac's. The setting is put back as it was.
         if Transcripts.available {
@@ -2805,6 +2898,11 @@ enum SelfTest {
             log("AUTO PLAN \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        return ok
+    }
+
+    private static func checkMCPTools(project: Project, outDir: URL) async -> Bool {
+        var ok = true
         // MCP tools: an agent adds two clips, trims, splits, grades, adds a dissolve and deletes with
         // ripple; each call is one undo step; bad input is a clear error, not a crash.
         do {
@@ -3091,6 +3189,11 @@ enum SelfTest {
             log("MAGIC DRAFT \(good ? "OK" : "FAIL") \(detail)")
             ok = ok && good
         }
+        return ok
+    }
+
+    private static func checkConnectionsAndMedia(project: Project, mediaDir: URL, outDir: URL) async -> Bool {
+        var ok = true
         // Connect buttons, against a throwaway home folder: Codex's settings keep every other line,
         // and the Claude extension holds a valid manifest and its launcher.
         do {
@@ -3371,6 +3474,9 @@ enum SelfTest {
                        spread(plain), spread(a), spread(dark), mean(plain), mean(a), clump, (a == again).description, (a != b).description, maskOK.description))
             ok = ok && good
         }
+        // Dynamic model discovery: Codex reads every visible model from models_cache.json in priority order;
+        // Antigravity groups effort suffixes from `agy models` and keeps standalone models without effort.
+        ok = ok && testMagicModels()
         // Downloading music for an agent: audio is kept (with its source noted), anything else refused.
         do {
             let folder = outDir.appendingPathComponent("download-test", isDirectory: true)
@@ -3417,6 +3523,11 @@ enum SelfTest {
             log("MEDIA DELETE \(good ? "OK" : "FAIL") gone=\(gone) undo=\(back) redo=\(again)")
             ok = ok && good
         }
+        return ok
+    }
+
+    private static func checkLocalMagicAndCaptions(project: Project, media: MediaStore, video: MediaAsset, outDir: URL) async -> Bool {
+        var ok = true
         // Local Magic on an edit: repeats out, long shots trimmed, cuts on the beat, ends on a bar, no gaps,
         // the song trimmed to fit, and a doubled title out.
         do {
@@ -3910,6 +4021,68 @@ enum SelfTest {
         }
         ok = captionStyle() && ok
         ok = await alphaCheck(outDir) && ok
-        log(ok ? "SELFTEST OK" : "SELFTEST FAIL")
+        return ok
+    }
+
+    /// Checks dynamic Codex (`models_cache.json`) and Antigravity (`agy models`) parsing without running external tools.
+    private static func testMagicModels() -> Bool {
+        let codexJSON = Data("""
+        {
+          "models": [
+            {"slug": "gpt-6.2-sol", "visibility": "hide"},
+            {"slug": "no-visibility"},
+            {
+              "slug": "gpt-6.2-sol",
+              "display_name": "GPT-6.2-Sol",
+              "visibility": "list",
+              "priority": 2,
+              "default_reasoning_level": "medium",
+              "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "ultra"}]
+            },
+            {
+              "slug": "gpt-hidden",
+              "display_name": "Hidden",
+              "visibility": "hide",
+              "priority": 0
+            },
+            {
+              "slug": "gpt-6.3-astra",
+              "display_name": "GPT-6.3-Astra",
+              "visibility": "list",
+              "priority": 1,
+              "default_reasoning_level": "low",
+              "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "xhigh"}, {"effort": "ultra"}, {"effort": "persistent"}]
+            }
+          ]
+        }
+        """.utf8)
+        let hidden = Data(#"{"models":[{"slug":"hidden","visibility":"hide"}]}"#.utf8)
+        let codex = MagicAgent.parseCodexModels(from: codexJSON) ?? []
+        let codexOK = MagicAgent.parseCodexModels(from: hidden) == []
+            && MagicAgent.parseCodexModels(from: Data()) == nil
+            && codex.map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol"]
+            && codex.first?.name == "GPT-6.3-Astra"
+            && codex.first?.efforts == ["low", "high", "xhigh"]
+            && codex.first?.defaultEffort == "low"
+
+        let agyOutput = """
+        Fetching available models...
+        gemini-4-neon-high\tGemini 4 Neon (High)
+        gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+        gemini-4-neon-low\tGemini 4 Neon (Low)
+        gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+        claude-opus-5-5-high  Claude Opus 5.5 (High)
+        claude-opus-5-5-medium  Claude Opus 5.5 (Medium)
+        """
+        let agy = MagicAgent.parseAntigravityModels(agyOutput)
+        let agyOK = agy.map(\.id) == ["gemini-4-neon", "gemini-pro-orchestrator-neon", "claude-opus-5-5"]
+            && agy[0].name == "Gemini 4 Neon" && agy[0].efforts == ["low", "high", "xhigh"] && agy[0].defaultEffort == "high"
+            && agy[1].name == "Orchestrator (Neon)" && agy[1].efforts.isEmpty && agy[1].defaultEffort.isEmpty
+            && agy[2].name == "Claude Opus 5.5" && agy[2].efforts == ["medium", "high"] && agy[2].defaultEffort == "medium"
+
+        let nameOK = MagicAgent.Kind.gemini.name == "Antigravity"
+        let good = codexOK && agyOK && nameOK
+        log("MAGIC MODELS \(good ? "OK" : "FAIL") codex=\(codexOK) agy=\(agyOK) name=\(nameOK)")
+        return good
     }
 }

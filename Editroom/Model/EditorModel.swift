@@ -616,7 +616,7 @@ final class EditorModel: ObservableObject {
                         try? await Task.sleep(nanoseconds: 2_500_000_000)
                         MagicAgent.shared.asking = false
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        FileHandle.standardError.write("MAGIC REOPEN kept \"\(MagicAgent.shared.prompt)\"\n".data(using: .utf8)!)
+                        FileHandle.standardError.write("MAGIC REOPEN kept \"\(self.magicPrompt)\"\n".data(using: .utf8)!)
                         MagicAgent.shared.asking = true
                     }
                 }
@@ -1211,6 +1211,7 @@ final class EditorModel: ObservableObject {
         }
         let m = Marker(time: t, name: "Marker \((project.markers?.count ?? 0) + 1)")
         mutate { p in p.markers = (p.markers ?? []) + [m] }
+        if !isPlaying { editingMarker = m.id }
     }
 
     func updateMarker(_ id: UUID, _ change: (inout Marker) -> Void) {
@@ -1239,6 +1240,13 @@ final class EditorModel: ObservableObject {
     func setRangeEdgeLive(isIn: Bool, to t: Double) {
         live(autoCommit: false) { p in
             if isIn { p.inPoint = t } else { p.outPoint = t }
+        }
+    }
+
+    func editRemark(_ id: UUID, text: String) {
+        live { p in
+            guard let i = p.markers?.firstIndex(where: { $0.id == id }) else { return }
+            p.markers![i].editRemark(text)
         }
     }
 
@@ -1937,6 +1945,9 @@ final class EditorModel: ObservableObject {
             p.fps = fps
         }
     }
+
+    /// Keep unsent text and marker notes with their project, including while switching tabs.
+    @Published var magicPrompt = ""
 
     /// Prompts sent with Magic in this project, newest first.
     var magicHistory: [MagicHistory.Entry] { project.magicHistory ?? [] }
@@ -3215,6 +3226,7 @@ final class EditorModel: ObservableObject {
     func load(_ p: Project, url: URL?, offerLocate: Bool = false) {
         // Something's open now: what was open last time isn't reopened over it.
         needsRestore = false
+        magicPrompt = ""
         if isPlaying { pause() }
         commitLive()
         undoStack.removeAll()

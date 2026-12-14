@@ -658,6 +658,45 @@ struct Marker: Codable, Hashable, Identifiable {
     var time: Double
     var name: String
     var tint: Tint = .yellow
+    var remark: String?
+    var resolved: Bool?
+
+    var reviewText: String { (remark ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    mutating func editRemark(_ text: String) {
+        remark = text.isEmpty ? nil : text
+        if reviewText.isEmpty { resolved = nil }
+    }
+
+    private static let reviewHeader = "Apply these review notes at the original timeline timestamps. Make duration-changing edits from latest to earliest."
+    private static let reviewEnd = "End of review notes."
+
+    /// Keep the batch editable and recognizable when recalled from prompt history.
+    static func reviewRange(in draft: String) -> Range<String.Index>? {
+        guard let start = draft.range(of: reviewHeader) else { return nil }
+        let end = draft.range(of: "\n" + reviewEnd, options: .backwards, range: start.upperBound..<draft.endIndex)
+        return start.lowerBound..<(end?.upperBound ?? draft.endIndex)
+    }
+
+    static func replacingReview(in draft: String, with batch: String) -> String {
+        if let range = reviewRange(in: draft) {
+            return draft.replacingCharacters(in: range, with: batch)
+        }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "@selected" ? batch : draft + "\n\n" + batch
+    }
+
+    /// Times belong to the original timeline, even when a request includes ripple edits.
+    static func reviewPrompt(for markers: [Marker], excluding skipped: Set<UUID>) -> String? {
+        let notes = markers.filter { !$0.reviewText.isEmpty && $0.resolved != true && !skipped.contains($0.id) }
+            .sorted { $0.time < $1.time }
+        guard !notes.isEmpty else { return nil }
+        let lines = notes.enumerated().map { index, marker in
+            "\(index + 1). [\(Timecode.precise(marker.time))] \(marker.reviewText)"
+        }
+        return ([reviewHeader] + lines + [reviewEnd])
+            .joined(separator: "\n")
+    }
 }
 
 extension Project {
@@ -1353,6 +1392,14 @@ enum Timecode {
         let c = cs % 100, secs = cs / 100
         let s = secs % 60, m = (secs / 60) % 60, h = secs / 3600
         return h > 0 ? String(format: "%d:%02d:%02d.%02d", h, m, s, c) : String(format: "%d:%02d.%02d", m, s, c)
+    }
+
+    /// Hundredths can round a cut back into the previous shot. Keep sub-frame precision for Magic.
+    static func precise(_ t: Double) -> String {
+        let us = Int((max(0, t) * 1_000_000).rounded())
+        if us % 10_000 == 0 { return simple(t) }
+        let whole = simple(Double(us / 1_000_000))
+        return String(whole.dropLast(2)) + String(format: "%06d", us % 1_000_000)
     }
 
     static func full(_ t: Double, fps: Double) -> String {
