@@ -31,7 +31,7 @@ final class Workspace: ObservableObject {
     }
 
     /// While Magic works on the tab in front, it stays in front.
-    private var locked: Bool { MagicState.shared.stage != nil || MagicShow.isRunning }
+    private var locked: Bool { MagicAgent.shared.working || MagicShow.isRunning }
 
     private func watchActive() {
         activeWatch = active.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -170,4 +170,10 @@ final class PanelLayout: ObservableObject {
     static let shared = PanelLayout()
     @Published var libraryWidth: CGFloat = 252
     @Published var timelineHeight: CGFloat = 360
+    @Published var magicOpen = false
+    @Published var magicWidth: CGFloat = 420
+
+    func chatWidth(_ proposed: CGFloat, in window: CGFloat) -> CGFloat {
+        min(max(340, proposed), window * 0.5, window - 740)
+    }
 }

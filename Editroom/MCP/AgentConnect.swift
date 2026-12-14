@@ -233,7 +233,9 @@ final class AgentConnect: ObservableObject {
     /// Editroom moved, or a new copy runs from somewhere else: the launchers the AI apps already have
     /// are pointed at this copy (once a launch), so they don't go on starting an old one.
     private func followMove() {
-        guard !Self.followed, !CommandLine.arguments.contains("--selftest") else { return }
+        // A test or helper launch (or a separately bundled preview) must leave the installed app's launchers alone.
+        guard !Self.followed, !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--") }),
+              Self.editroomBundleID == "com.wonderassembly.Editroom" else { return }
         Self.followed = true
         let fm = FileManager.default
         var launchers = [(supportFolder.appendingPathComponent("editroom-mcp"), "codex"),

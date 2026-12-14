@@ -2483,11 +2483,10 @@ struct MarkerPanel: View {
         guard let prompt = Marker.reviewPrompt(for: markers, excluding: skipped) else { return }
         model.magicPrompt = Marker.replacingReview(in: model.magicPrompt, with: prompt)
         model.editingMarker = nil
-        // Let the marker popover return focus before presenting the Magic prompt.
+        // Let the marker popover return focus before showing the Magic chat.
         DispatchQueue.main.async {
             AgentConnect.shared.refresh()
-            ai.note = nil
-            ai.asking = true
+            PanelLayout.shared.magicOpen = true
         }
     }
 }

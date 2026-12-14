@@ -50,13 +50,16 @@ Download the latest release from [GitHub Releases](https://github.com/robbietilt
 - Every clip is transcribed, so you can search what was said
 
 ### Magic
-Say what you want, and watch it get cut. Type a request like *"Make an intro montage from the best moments. Cut to the beat. Slow-mo on @birthday-party when cake is thrown"* and pick who does the work:
+Click **Magic** to open a chat beside the preview and timeline. Drag the divider to resize it. Type a request like *"Make an intro montage from the best moments. Cut to the beat. Slow-mo on @birthday-party when cake is thrown"* and pick who does the work:
 
 - **Claude** — uses your Claude plan, through the Claude app
 - **ChatGPT** — uses your ChatGPT plan, through ChatGPT or Codex
+- **Antigravity** — uses your Google plan, through the Antigravity app or CLI
 - **Local** — runs entirely on your Mac with Apple's on-device model, with nothing sent anywhere
 
-Mention a clip with `@` or point at the playhead with `@playhead`. Every Magic edit can be undone.
+Mention a clip with `@` or point at the playhead with `@playhead`. Return sends a request and Shift-Return adds a line. Every Magic edit can be undone.
+
+Each open project keeps its own conversation and draft when you hide the panel. Claude, ChatGPT, and Antigravity each receive up to six recent exchanges with that provider for follow-up requests. Use **New chat** to clear the conversation. Only the prompt history is saved with the project.
 
 ### Works with AI agents
 - Claude and ChatGPT can edit an open project directly over MCP, with their own cursor on the timeline. Connect them in Settings › Magic; no API keys needed.

@@ -192,7 +192,13 @@ final class EditorModel: ObservableObject {
     /// Set while something is being dragged out of the library.
     var dragPayload: DragPayload?
 
-    private var undoStack: [Project] = []
+    let magicChat = MagicChat()
+    /// A reply can undo its edit only while that step is still on top.
+    private(set) var undoRevision = 0
+    var hasLiveEdit: Bool { liveSnapshot != nil }
+    private var undoStack: [Project] = [] {
+        didSet { undoRevision += 1 }
+    }
     private var redoStack: [Project] = []
     /// For each redo step, the library items there were before it: so redoing a deletion takes the
     /// items away again, without touching anything imported since.
@@ -610,20 +616,41 @@ final class EditorModel: ObservableObject {
                     if let k = args.firstIndex(of: "--magic-tab"), args.count > k + 1, let tab = MagicAgent.Tab(rawValue: args[k + 1]) {
                         MagicAgent.shared.tab = tab
                     }
-                    MagicAgent.shared.asking = true
-                    // `--magic-reopen` (testing): close the popover and open it again, as after looking around.
+                    PanelLayout.shared.magicOpen = true
+                    // `--magic-reopen` (testing): wait for the actual panel and any simulated typing.
                     if args.contains("--magic-reopen") {
-                        try? await Task.sleep(nanoseconds: 2_500_000_000)
-                        MagicAgent.shared.asking = false
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        FileHandle.standardError.write("MAGIC REOPEN kept \"\(self.magicPrompt)\"\n".data(using: .utf8)!)
-                        MagicAgent.shared.asking = true
+                        // A background command-line launch can have no scene. Mount the same editor for the test.
+                        var host: NSWindow?
+                        if NSApp.windows.isEmpty {
+                            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                                  styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+                            window.contentView = NSHostingView(rootView: ContentView(model: self))
+                            window.orderFront(nil)
+                            host = window
+                        }
+                        defer { host?.orderOut(nil) }
+                        let typing = args.contains("--magic-type")
+                        for _ in 0..<150 {
+                            if MagicAnchors.rect("magicPanel") != nil && (!typing || !self.magicPrompt.isEmpty) { break }
+                            try? await Task.sleep(for: .milliseconds(100))
+                        }
+                        let draft = self.magicPrompt
+                        PanelLayout.shared.magicOpen = false
+                        try? await Task.sleep(for: .seconds(1))
+                        PanelLayout.shared.magicOpen = true
+                        for _ in 0..<50 where MagicAnchors.rect("magicPanel") == nil {
+                            try? await Task.sleep(for: .milliseconds(100))
+                        }
+                        let kept = MagicAnchors.rect("magicPanel") != nil && self.magicPrompt == draft && (!typing || !draft.isEmpty)
+                        FileHandle.standardError.write(Data("MAGIC REOPEN \(kept ? "kept" : "FAIL") \"\(self.magicPrompt)\"\n".utf8))
                     }
                 }
                 // `--magic-note` (testing): shows a sample finished note.
                 if args.contains("--magic-note") {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    MagicAgent.shared.note = MagicAgent.Note(agent: .chatgpt, text: "I cut it from 12 seconds to 8, took out the repeated shots, and timed the cuts to the music. Your library has no sound effects, so I couldn't add any.", changed: true, detail: "GPT-6.2-Sol · Low · 56s")
+                    PanelLayout.shared.magicOpen = true
+                    self.magicChat.begin("Make the cut shorter and sync it to the beat.", tab: .chatgpt, model: self)
+                    self.magicChat.finish(MagicAgent.Note(agent: .chatgpt, text: "I cut it from 12 seconds to 8, took out the repeated shots, and timed the cuts to the music. Your library has no sound effects, so I couldn't add any.", changed: true, detail: "GPT-6.2-Sol · Low · 56s"), model: self)
                 }
                 // `--magic-local "request"` (testing): Local Magic with a request, read on this Mac.
                 if let k = args.firstIndex(of: "--magic-local"), args.count > k + 1 {
@@ -3224,6 +3251,7 @@ final class EditorModel: ObservableObject {
     }
 
     func load(_ p: Project, url: URL?, offerLocate: Bool = false) {
+        magicChat.clear()
         // Something's open now: what was open last time isn't reopened over it.
         needsRestore = false
         magicPrompt = ""

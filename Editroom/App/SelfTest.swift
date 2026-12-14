@@ -29,6 +29,13 @@ enum SelfTest {
             }
             return
         }
+        if args.contains("--magic-chat-test") {
+            Task { @MainActor in
+                let ok = testMagicChat()
+                exit(ok ? 0 : 1)
+            }
+            return
+        }
         // `--bench <dir>`: how fast the preview pipeline makes frames from the 4K clips in a folder.
         if let i = args.firstIndex(of: "--bench"), args.count > i + 1 {
             let dir = URL(fileURLWithPath: args[i + 1])
@@ -1231,6 +1238,8 @@ enum SelfTest {
             log("HISTORY \(good ? "OK" : "FAIL") order=\(order) file=\(file) opensOld=\(opensOld) capped=\(capped)")
             ok = ok && good
         }
+        // Magic chat is scoped to the project. A follow-up sees only this provider's completed turns.
+        ok = testMagicChat() && ok
         // An AI's edit, played as its result: an AI adds clips one after another, each at full length then
         // trimmed (so played in order every step waits for the last). As a result the new clips all fly in
         // at once, and the show still ends exactly where the AI's edits do.
@@ -2571,17 +2580,18 @@ enum SelfTest {
         if Transcripts.available {
             let defaults = UserDefaults.standard
             let before = defaults.string(forKey: Transcripts.languageKey)
-            defaults.set("vi_VN", forKey: Transcripts.languageKey)
-            let vi = await Transcripts.resolve()
+            // Use Esperanto here as the transcriber now resolves Vietnamese on some systems.
+            defaults.set("eo", forKey: Transcripts.languageKey)
+            let unavailable = await Transcripts.resolve()
             defaults.set("es_ES", forKey: Transcripts.languageKey)
             let es = await Transcripts.resolve()
             defaults.set("", forKey: Transcripts.languageKey)
             let auto = await Transcripts.resolve()
             if let before { defaults.set(before, forKey: Transcripts.languageKey) } else { defaults.removeObject(forKey: Transcripts.languageKey) }
-            let unsupported = vi.locale == nil && vi.name.lowercased().contains("vietnam")
+            let unsupported = unavailable.locale == nil && unavailable.name == Locale.current.localizedString(forLanguageCode: "eo")
             let spanish = es.locale?.language.languageCode?.identifier == "es"
             let automatic = auto.locale != nil
-            log("SPEECH LANGUAGE \(unsupported && spanish && automatic ? "OK" : "FAIL") unsupported=\(unsupported) (\(vi.name)) spanish=\(spanish) (\(es.locale?.identifier ?? "-")) automatic=\(automatic) (\(auto.locale?.identifier ?? "-"))")
+            log("SPEECH LANGUAGE \(unsupported && spanish && automatic ? "OK" : "FAIL") unsupported=\(unsupported) (\(unavailable.name)) spanish=\(spanish) (\(es.locale?.identifier ?? "-")) automatic=\(automatic) (\(auto.locale?.identifier ?? "-"))")
             ok = ok && unsupported && spanish && automatic
         }
         // Overwriting into the middle of a clip with its sound: both halves keep their sound linked. Over the
@@ -4083,6 +4093,37 @@ enum SelfTest {
         let nameOK = MagicAgent.Kind.gemini.name == "Antigravity"
         let good = codexOK && agyOK && nameOK
         log("MAGIC MODELS \(good ? "OK" : "FAIL") codex=\(codexOK) agy=\(agyOK) name=\(nameOK)")
+        return good
+    }
+
+    /// Checks Magic chat scoping, undo safety, interruption, and provider isolation (including Antigravity).
+    private static func testMagicChat() -> Bool {
+        let m = EditorModel()
+        let chat = m.magicChat
+        chat.begin("Tighten the intro", tab: .chatgpt, model: m)
+        m.mutate { $0.width = 1280 }
+        chat.finish(.init(agent: .chatgpt, text: "Shortened it.", changed: true), model: m)
+        let isolated = chat.context(for: .claude).isEmpty && EditorModel().magicChat.turns.isEmpty
+        let followUp = chat.context(for: .chatgpt).contains("Shortened it.")
+        chat.undo(in: m)
+        let undone = m.project.width == 1920 && chat.turns.last?.undone == true
+        chat.begin("Adjust the pace", tab: .local, model: m)
+        m.mutate { $0.width = 1280 }
+        chat.finish(.init(agent: nil, text: "Done.", changed: true), model: m)
+        m.mutate { $0.width = 1440 }
+        chat.undo(in: m)
+        let safe = m.project.width == 1440 && !chat.canUndo(in: m)
+        chat.begin("Try again", tab: .claude, model: m)
+        MagicChat.interrupt("Stopped.")
+        let stopped = chat.turns.last?.interrupted == true && chat.context(for: .claude).isEmpty
+        chat.begin("Check color", tab: MagicAgent.Kind.gemini.tab, model: m)
+        chat.finish(.init(agent: .gemini, text: "Looked at colors.", changed: false), model: m)
+        let geminiOK = chat.context(for: .gemini).contains("Looked at colors.")
+            && !chat.context(for: .chatgpt).contains("Looked at colors.")
+        m.magicPrompt = "draft"
+        m.load(Project(), url: nil)
+        let good = isolated && followUp && undone && safe && stopped && geminiOK && chat.turns.isEmpty && m.magicPrompt.isEmpty
+        log("MAGIC CHAT \(good ? "OK" : "FAIL") isolated=\(isolated) followUp=\(followUp) undone=\(undone) safe=\(safe) stopped=\(stopped) gemini=\(geminiOK)")
         return good
     }
 }

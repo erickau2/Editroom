@@ -164,8 +164,8 @@ struct MentionField: NSViewRepresentable {
                     DispatchQueue.main.async { self.parent.onQuery(nil) }
                     return true
                 }
-                // Not the text view's word completion: esc goes on to whatever holds the box (the popover closes).
-                _ = tv.nextResponder?.tryToPerform(#selector(NSResponder.cancelOperation(_:)), with: nil)
+                // Return keyboard control to the timeline without dismissing the conversation.
+                tv.window?.makeFirstResponder(TimelineCanvas.current)
                 return true
             default: return false
             }

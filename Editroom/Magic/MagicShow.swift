@@ -114,6 +114,7 @@ final class MagicShow: NSObject {
     /// Stop (the Magic button) or esc: whatever Magic is doing stops. While it's still working out the
     /// edit nothing has changed; mid-edit, everything the swarm has done so far is put back.
     static func stopAll() {
+        MagicChat.interrupt("Stopped.")
         runID += 1
         if let show = current, !show.agentMode { show.abort() }
         MagicAgent.shared.stop()
@@ -197,8 +198,11 @@ final class MagicShow: NSObject {
                 && (recipe.keepOnly.isEmpty || recipe.keepOnly.contains(a.id)) && !recipe.takeOut.contains(a.id)
         }
         guard !visuals.isEmpty else {
+            MagicThinking.current?.end()
             if let done, recipe.isFocused {
                 done("\(recipe.mediaNames.joined(separator: ", ")) \(recipe.mediaNames.count == 1 ? "isn't" : "aren't") in your \(improving ? "edit" : "Media"), so there was nothing to keep.", false)
+            } else if let done {
+                done("Add a photo or a video at least one second long to make a cut.", false)
             } else {
                 NSSound.beep()
             }
@@ -1632,8 +1636,8 @@ final class MagicShow: NSObject {
         if MagicThinking.current == nil { MagicState.shared.stage = nil }
         let callback = onFinish
         onFinish = nil
-        // A moment after the overlay closes, or a popover opened now (the finished note) closes with it.
-        if let callback { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { callback() } }
+        // Record the result before the next edit can start.
+        callback?()
         // Left at the start, paused: the person plays it when they're ready.
         // `--magic-undo` (testing): check one undo takes the whole cut away.
         if CommandLine.arguments.contains("--magic-undo") {

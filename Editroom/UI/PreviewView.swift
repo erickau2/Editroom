@@ -374,11 +374,14 @@ struct TransportBar: View {
     let meters: MeterState
     @Binding var zoom: Double?
 
+    @State private var compact = false
     private static let zooms: [(String, Double?)] = [("Fit", nil), ("25%", 0.25), ("50%", 0.5), ("100%", 1), ("200%", 2)]
 
     var body: some View {
         let fps = model.project.fps
-        ZStack {
+        // In a narrow split the timecode and transport need separate rows.
+        let layout = compact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(ZStackLayout())
+        layout {
             HStack(alignment: .center, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     LiveTimecodeField(clock: clock, fps: fps) { model.seek(to: $0) }
@@ -433,6 +436,7 @@ struct TransportBar: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 76)
+        .onGeometryChange(for: Bool.self) { $0.size.width < 630 } action: { compact = $0 }
     }
 }
 

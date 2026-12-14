@@ -568,8 +568,11 @@ enum MagicLock {
             if mods == .command, let c = e.charactersIgnoringModifiers?.lowercased(), ["q", "h", "m"].contains(c) { return .pass }
             if allowSpace, e.keyCode == 49, mods.isEmpty { return .pass }
             return .blocked
+        case .scrollWheel:
+            return MagicAnchors.rect("magicPanel")?.contains(e.locationInWindow) == true ? .pass : .blocked
         case .leftMouseDown:
             if let button, button.contains(e.locationInWindow) { return .stop }
+            if MagicAnchors.rect("magicStop")?.contains(e.locationInWindow) == true { return .stop }
             // The title strip, left of the Magic button (Export is to its right).
             let fromTop = window.frame.height - e.locationInWindow.y
             if fromTop < 50, e.locationInWindow.x < (button?.minX ?? window.frame.width - 200) { return .pass }

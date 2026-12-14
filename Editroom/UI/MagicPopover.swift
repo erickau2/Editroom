@@ -1,17 +1,18 @@
 import AppKit
 import SwiftUI
 
-/// The Magic button's popover. The chip under the prompt picks Claude, ChatGPT, Antigravity or Local and the model.
-/// An AI that's ready shows the prompt; one that isn't walks through connecting it right here, and once it's
-/// connected the prompt shows. Disconnecting lives in Settings › Magic.
-struct MagicPopover: View {
+/// The Magic button opens a full-height conversation beside the editor. Tabs pick Claude, ChatGPT, Antigravity or
+/// Local (the ones shown in Settings › Magic). An AI that isn't set up walks through connecting it right here.
+struct MagicPanel: View {
     @ObservedObject var model: EditorModel
-    @ObservedObject var ai: MagicAgent
-    @ObservedObject var connections = AgentConnect.shared
-    @ObservedObject var server = MCPServer.shared
+    @ObservedObject var chat: MagicChat
+    @ObservedObject private var ai = MagicAgent.shared
+    @ObservedObject private var state = MagicState.shared
+    @ObservedObject private var connections = AgentConnect.shared
+    @ObservedObject private var server = MCPServer.shared
     let close: () -> Void
 
-    /// Closing the popover to look around keeps the draft in this project.
+    /// Hiding the panel to look around keeps the draft in this project.
     private var request: String {
         get { model.magicPrompt }
         nonmutating set { model.magicPrompt = newValue }
@@ -21,21 +22,59 @@ struct MagicPopover: View {
     private var hasReview: Bool { Marker.reviewRange(in: request) != nil }
 
     private var hasEdit: Bool { model.project.clips.contains { $0.kind != .audio } }
-
-    /// The prompt (and its own chip) shows: Local, or an AI that's set up.
-    private var showsPrompt: Bool {
+    private var hasMedia: Bool { !model.project.assets.isEmpty || !model.project.clips.isEmpty }
+    /// Local, or an AI that's installed, connected and can run.
+    private var ready: Bool {
         guard let kind = ai.tab.kind else { return true }
         return ai.installed(kind) && !(kind == .claude && connections.states[.claude] == .waiting)
             && ai.connected(kind) && ai.runnable(kind)
     }
+    private var automatic: Bool { request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// Review notes need an AI: Local can't apply them at their marked times.
+    private var localReview: Bool { ai.tab == .local && hasReview }
+    private var canSend: Bool {
+        ready && !localReview && !ai.working && !MagicShow.isRunning && (hasMedia || (ai.tab != .local && !automatic))
+    }
+    private var ideas: [(String, [Idea])] {
+        ai.tab == .local ? LocalIdeas.sections(hasEdit: hasEdit) : CloudIdeas.sections(hasEdit: hasEdit)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            content
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Image(systemName: "wand.and.sparkles").font(.system(size: 14))
+                Text("Magic Chat").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                IconButton(symbol: "square.and.pencil", help: "New chat") { chat.clear() }
+                    .disabled(chat.turns.isEmpty || ai.working)
+                IconButton(symbol: "gearshape", help: "Magic settings") { model.showAgents = true }
+                    .disabled(ai.working)
+                IconButton(symbol: "xmark", help: "Hide Magic chat", action: close)
+                    .disabled(ai.working)
+            }
+            .foregroundStyle(Theme.text)
+            .padding(.leading, 16).padding(.trailing, 10)
+            .frame(height: 44)
+            Hairline()
+            if ai.shownTabs.count > 1 {
+                AITabs(tabs: ai.shownTabs, selection: $ai.tab)
+                    .padding(14)
+                    .disabled(ai.working)
+            }
+            if chat.turns.isEmpty && ready {
+                welcome
+            } else {
+                conversation
+            }
+            if let kind = ai.tab.kind, !ready {
+                connection(kind).padding(.horizontal, 14).padding(.bottom, 12)
+                if chat.turns.isEmpty { Spacer() }
+            }
+            composer.padding(14)
         }
-        .padding(14)
-        .frame(width: 380)
+        .frame(maxHeight: .infinity)
         .background(Theme.panel)
+        .background(MagicAnchor(key: "magicPanel"))
         .onAppear {
             connections.refresh()
             if !ai.shownTabs.contains(ai.tab), let first = ai.shownTabs.first { ai.tab = first }
@@ -43,113 +82,212 @@ struct MagicPopover: View {
         .task(id: ai.connected(.gemini)) { await ai.refreshModels() }
     }
 
-    // MARK: What the tab shows
+    private var welcome: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Image(systemName: "sparkles").font(.system(size: 24)).foregroundStyle(Theme.accent)
+                Text(!hasMedia ? "Start with your footage" : hasEdit ? "What would you like to change?" : "What would you like to make?")
+                    .font(.system(size: 19, weight: .semibold))
+                if !hasMedia {
+                    Text("Import clips to start editing with Magic.").foregroundStyle(Theme.textDim)
+                    PillButton(title: "Import media", prominent: false) { model.showImportPanel() }
+                } else if ai.tab == .local && !LocalBrain.available {
+                    Text("Local can still make a quick cut from your media.").foregroundStyle(Theme.textDim)
+                } else {
+                    Text("Type @ to reference a clip, selection or playhead.")
+                        .foregroundStyle(Theme.textDim).padding(.bottom, 8)
+                    ForEach(ideas.first?.1.prefix(3) ?? [], id: \.name) { idea in
+                        Button { request = idea.prompt } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: idea.symbol).frame(width: 18)
+                                Text(idea.name)
+                                Spacer()
+                                Image(systemName: "arrow.up.left").foregroundStyle(Theme.textFaint)
+                            }
+                            .padding(11)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(Theme.ink.opacity(0.045)))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(Theme.text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(22)
+        }
+    }
 
-    @ViewBuilder private var content: some View {
-        if let kind = ai.tab.kind {
-            if !ai.installed(kind) {
-                Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Get the \(kind.app.title) app",
-                         text: kind == .claude ? "Claude edits for you through the Claude app on this Mac. Install it, then come back to connect."
-                             : kind == .gemini ? "Antigravity edits for you through Google's Antigravity app or CLI on this Mac. Install it, then come back to connect."
-                             : "ChatGPT edits for you through the ChatGPT app on this Mac. Install it, then come back to connect.") {
-                    PillButton(title: "Download \(kind.app.title)", prominent: true) {
-                        if let url = (kind == .claude ? AgentApp.claude : kind.app).download { NSWorkspace.shared.open(url) }
-                    }
-                }
-            } else if kind == .claude, connections.states[.claude] == .waiting {
-                Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Finish in the Claude app",
-                         text: "Claude is asking whether to add Editroom. Click Install there and this updates by itself.") {
-                    HStack(spacing: 8) {
-                        PillButton(title: "Cancel", prominent: false) { connections.cancelWaiting() }
-                        PillButton(title: "Open Claude again", prominent: false) { connections.reopenClaude() }
-                    }
-                }
-            } else if !ai.connected(kind) {
-                Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Connect \(kind.name)",
-                         text: kind == .claude ? "Let Claude edit for you, with your Claude plan. Nothing is shared until you ask it to make an edit."
-                             : kind == .gemini ? "Let Antigravity edit for you, with your Google plan. Nothing is shared until you ask it to make an edit."
-                             : "Let ChatGPT edit for you, with your ChatGPT plan. Nothing is shared until you ask it to make an edit.") {
-                    PillButton(title: "Connect", prominent: true) { connect(kind) }
-                }
-                if case .failed(let why) = connections.states[app(for: kind)] {
-                    Text(why).font(.system(size: 11)).foregroundStyle(Color(hex: 0xE5735C)).frame(maxWidth: .infinity).padding(.top, 6)
-                }
-            } else if !ai.runnable(kind), kind == .gemini {
-                // Connected, but Magic runs Antigravity's CLI, which is a separate install from Google.
-                Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Get the Antigravity CLI",
-                         text: "Magic runs Antigravity with the agy command-line agent. Install it once, then come back.") {
-                    PillButton(title: "Get the Antigravity CLI", prominent: true) {
-                        if let url = URL(string: "https://antigravity.google/product/antigravity-cli") { NSWorkspace.shared.open(url) }
-                    }
-                }
-            } else if !ai.runnable(kind) {
-                // Connected for use from the Claude app, but Magic runs Claude Code, which the Claude
-                // app installs the first time its Code tab is opened.
-                Centered(logo: AppLogo(kind: kind, size: 32), chip: AnyView(AIChip(ai: ai, addModel: addModel)), note: "Uses your \(kind == .gemini ? "Google" : kind.name) plan", title: "Open Claude Code once",
-                         text: "Magic uses Claude Code, which comes with the Claude app. Open the Claude app's Code tab once, then come back.") {
-                    PillButton(title: "Open Claude", prominent: true) {
-                        if let url = AgentConnect.appURL(AgentConnect.claudeBundleID) {
-                            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    private var conversation: some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    ForEach(chat.turns) { turn in
+                        Text(turn.request)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.text)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(Theme.raised))
+                            .padding(.leading, 30)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                        if let note = turn.reply {
+                            MagicNoteView(note: note)
+                            if turn.undone {
+                                Label("Edit undone", systemImage: "arrow.uturn.backward")
+                                    .font(.system(size: 11)).foregroundStyle(Theme.textDim)
+                            } else if turn.id == chat.turns.last?.id && chat.canUndo(in: model) {
+                                PillButton(title: "Undo edit", prominent: false) { chat.undo(in: model) }
+                                    .disabled(ai.working)
+                            }
+                        } else {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(state.activity ?? state.stage ?? state.status ?? ai.status ?? "Working…")
+                                    .font(.system(size: 12)).foregroundStyle(Theme.textDim)
+                                Spacer()
+                                if ai.working {
+                                    PillButton(title: "Stop", prominent: false, action: MagicShow.stopAll)
+                                        .background(MagicAnchor(key: "magicStop"))
+                                }
+                            }
                         }
                     }
+                    Color.clear.frame(height: 1).id("end")
                 }
-            } else {
-                PromptForm(model: model, ai: ai, kind: kind, request: $model.magicPrompt, hasEdit: hasEdit) { go(kind) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18)
+            }
+            .onAppear { reader.scrollTo("end", anchor: .bottom) }
+            .onChange(of: chat.turns.last?.id) { _, _ in reader.scrollTo("end", anchor: .bottom) }
+            .onChange(of: chat.turns.last?.reply?.id) { _, _ in reader.scrollTo("end", anchor: .bottom) }
+        }
+    }
+
+    @ViewBuilder private var composer: some View {
+        if ai.tab == .local, !hasReview, let reason = LocalBrain.unavailableReason {
+            VStack(spacing: 12) {
+                Text(reason).font(.system(size: 12)).foregroundStyle(Theme.textDim)
+                PillButton(title: hasEdit ? "Improve edit" : "Make quick cut", prominent: true) { send("") }
+                    .disabled(!canSend)
             }
         } else {
-            // Laid out like the AI tabs, with ideas Local can do.
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(hasEdit ? "What should change?" : "What should it make?")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.text)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    IdeasMenu(sections: ideas) { request = $0 }
+                    HistoryMenu(model: model) { request = $0 }
                     Spacer()
-                    if LocalBrain.available {
-                        HStack(spacing: 5) {
-                            IdeasMenu(sections: LocalIdeas.sections(hasEdit: hasEdit)) { idea in
-                                request = idea
-                            }
-                            HistoryMenu(model: model) { request = $0 }
-                        }
-                    }
+                    Text("Return to send · ⇧Return for a new line")
+                        .font(.system(size: 10.5)).foregroundStyle(Theme.textFaint)
                 }
-                .padding(.bottom, 8)
-                if hasReview {
-                    Text("Choose Claude, ChatGPT or Antigravity below to apply notes at their marked times.")
+                if localReview {
+                    Text("Choose Claude, ChatGPT or Antigravity to apply notes at their marked times.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.textDim)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.bottom, 8)
                 }
-                if LocalBrain.available || hasReview {
-                    // Apple's on-device model reads the request into settings Local follows.
-                    PromptBox(model: model, text: $model.magicPrompt,
-                              placeholder: hasEdit
-                                ? "Describe what to change (length, pace, look, music, vertical), or leave this empty to improve the edit."
-                                : "Describe the video you want (length, pace, look, music, vertical), or leave this empty for the best cut.",
-                              submit: goLocal)
-                        .padding(.bottom, 11)
-                } else if let why = LocalBrain.unavailableReason {
-                    Text(why)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Theme.textFaint)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.bottom, 11)
+                PromptBox(model: model, text: $model.magicPrompt,
+                          placeholder: ai.tab == .local ? "Describe your edit…" : "Ask a question or describe your edit…") {
+                    send(request)
                 }
-                HStack(alignment: .center, spacing: 5) {
-                    // Where the AI tabs pick a model: Local always uses Apple's, so plain text, not a chip.
-                    VStack(alignment: .leading, spacing: 5) {
-                        AIChip(ai: ai, addModel: addModel)
-                        PlanNote(text: "Apple Intelligence, on this Mac")
+                HStack(spacing: 5) {
+                    if let kind = ai.tab.kind {
+                        if ready {
+                            ModelChip(ai: ai, kind: kind)
+                            EffortChip(ai: ai, kind: kind)
+                        } else {
+                            Text("Connect to send").font(.system(size: 12)).foregroundStyle(Theme.textDim)
+                        }
+                    } else {
+                        Label("Apple Intelligence", systemImage: "apple.logo")
+                            .font(.system(size: 12)).foregroundStyle(Theme.textDim)
                     }
-                    Spacer()
-                    if hasReview {
+                    Spacer(minLength: 0)
+                    if localReview {
                         PillButton(title: "Remove notes", prominent: false) {
                             request = Marker.replacingReview(in: request, with: "")
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
                         }
+                    } else if automatic && hasMedia && ready {
+                        PillButton(title: hasEdit ? "Improve" : "Quick cut", prominent: true) { send("") }
+                            .disabled(!canSend)
                     } else {
-                        PillButton(title: "Make it", prominent: true, action: goLocal)
+                        Button { send(request) } label: {
+                            Image(systemName: "arrow.up.circle.fill").font(.system(size: 28))
+                                .foregroundStyle(Theme.text)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Send message")
+                        .disabled(!canSend)
+                    }
+                }
+                PlanNote(text: ai.tab.kind.map { "Uses your \($0 == .gemini ? "Google" : $0.name) plan" } ?? "On this Mac")
+            }
+            .disabled(ai.working)
+        }
+    }
+
+    private func send(_ text: String) {
+        guard canSend else { return }
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.addMagicPrompt(text, tab: ai.tab)
+        if let kind = ai.tab.kind {
+            ai.start(request: text, with: kind, model: model)
+        } else {
+            LocalMagic.run(text, model: model)
+        }
+        if text == request.trimmingCharacters(in: .whitespacesAndNewlines) { request = "" }
+    }
+
+    @ViewBuilder private func connection(_ kind: MagicAgent.Kind) -> some View {
+        if !ai.installed(kind) {
+            Centered(logo: AppLogo(kind: kind, size: 36), title: "Get the \(kind.app.title) app",
+                     text: kind == .claude ? "Claude edits for you through the Claude app on this Mac. Install it, then come back to connect."
+                         : kind == .gemini ? "Antigravity edits for you through Google's Antigravity app or CLI on this Mac. Install it, then come back to connect."
+                         : "ChatGPT edits for you through the ChatGPT app on this Mac. Install it, then come back to connect.") {
+                PillButton(title: "Download \(kind.app.title)", prominent: true) {
+                    if let url = (kind == .claude ? AgentApp.claude : kind.app).download { NSWorkspace.shared.open(url) }
+                }
+            }
+        } else if kind == .claude, connections.states[.claude] == .waiting {
+            Centered(logo: AppLogo(kind: kind, size: 36), title: "Finish in the Claude app",
+                     text: "Claude is asking whether to add Editroom. Click Install there and this updates by itself.") {
+                HStack(spacing: 8) {
+                    PillButton(title: "Cancel", prominent: false) { connections.cancelWaiting() }
+                    PillButton(title: "Open Claude again", prominent: false) { connections.reopenClaude() }
+                }
+            }
+        } else if !ai.connected(kind) {
+            Centered(logo: AppLogo(kind: kind, size: 36), title: "Connect \(kind.name)",
+                     text: kind == .claude ? "Let Claude edit for you, with your Claude plan. Nothing is shared until you send a message."
+                         : kind == .gemini ? "Let Antigravity edit for you, with your Google plan. Nothing is shared until you send a message."
+                         : "Let ChatGPT edit for you, with your ChatGPT plan. Nothing is shared until you send a message.") {
+                VStack(spacing: 7) {
+                    PillButton(title: "Connect \(kind.name)", prominent: true) { connect(kind) }
+                    Text("No API key needed").font(.system(size: 10.5)).foregroundStyle(Theme.textFaint)
+                }
+            }
+            if case .failed(let why) = connections.states[app(for: kind)] {
+                Text(why).font(.system(size: 11)).foregroundStyle(Color(hex: 0xE5735C)).frame(maxWidth: .infinity).padding(.top, 6)
+            }
+        } else if !ai.runnable(kind), kind == .gemini {
+            // Connected, but Magic runs Antigravity's CLI, which is a separate install from Google.
+            Centered(logo: AppLogo(kind: kind, size: 36), title: "Get the Antigravity CLI",
+                     text: "Magic runs Antigravity with the agy command-line agent. Install it once, then come back.") {
+                PillButton(title: "Get the Antigravity CLI", prominent: true) {
+                    if let url = URL(string: "https://antigravity.google/product/antigravity-cli") { NSWorkspace.shared.open(url) }
+                }
+            }
+        } else if !ai.runnable(kind) {
+            // Connected for use from the Claude app, but Magic runs Claude Code, which the Claude
+            // app installs the first time its Code tab is opened.
+            Centered(logo: AppLogo(kind: kind, size: 36), title: "Open Claude Code once",
+                     text: "Magic uses Claude Code, which comes with the Claude app. Open the Claude app's Code tab once, then come back.") {
+                PillButton(title: "Open Claude", prominent: true) {
+                    if let url = AgentConnect.appURL(AgentConnect.claudeBundleID) {
+                        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
                     }
                 }
             }
@@ -172,31 +310,60 @@ struct MagicPopover: View {
             connections.connect(app)
         }
     }
-
-    /// Settings › Magic, to connect an AI.
-    private func addModel() {
-        close()
-        model.showAgents = true
-    }
-
-    private func goLocal() {
-        guard !hasReview else { return }
-        close()
-        let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
-        request = ""
-        model.addMagicPrompt(text, tab: .local)
-        LocalMagic.run(text, model: model)
-    }
-
-    private func go(_ kind: MagicAgent.Kind) {
-        close()
-        model.addMagicPrompt(request, tab: MagicAgent.Tab(rawValue: kind.rawValue) ?? .claude)
-        ai.start(request: request, with: kind, model: model)
-        request = ""
-    }
 }
 
 // MARK: Pieces
+
+/// The AIs shown in Magic, and Local, in the style of the timeline's select and cut switch.
+private struct AITabs: View {
+    let tabs: [MagicAgent.Tab]
+    @Binding var selection: MagicAgent.Tab
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(tabs) { tab in
+                AITab(tab: tab, on: selection == tab) { selection = tab }
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.bg))
+    }
+}
+
+private struct AITab: View {
+    let tab: MagicAgent.Tab
+    let on: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let kind = tab.kind {
+                    AppLogo(kind: kind, size: 15).opacity(on ? 1 : 0.8)
+                } else {
+                    // Local runs on Apple Intelligence: Apple's mark, as the other tabs show their maker's.
+                    Image(systemName: "apple.logo").font(.system(size: 12.5, weight: .semibold))
+                        .frame(width: 15, height: 15)
+                        .offset(y: -1.5)
+                }
+                Text(tab.name)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .foregroundStyle(on || hovering ? Theme.text : Theme.textDim)
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Theme.raised : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.ink.opacity(on ? 0.1 : 0)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
 
 /// An AI's own app icon, from the app on this Mac.
 struct AppLogo: View {
@@ -235,61 +402,36 @@ struct AppLogo: View {
     }
 }
 
-/// A step to set an AI up, the prompt's height so the popover doesn't change size: logo, title and a line or two
-/// in the middle, then the AI chip and the step's buttons where the prompt's are.
+/// A centred step: logo, title, a line or two, and its buttons.
 private struct Centered<Buttons: View>: View {
     let logo: AppLogo
-    let chip: AnyView
-    /// Under the chip, as under the prompt's.
-    let note: String
     let title: String
     let text: String
     @ViewBuilder let buttons: () -> Buttons
 
-    /// The prompt's own height: its heading, box and bottom row.
-    static var height: CGFloat { 151 }
-
     var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                logo.padding(.bottom, 7)
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                    .padding(.bottom, 3)
-                Text(text)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.textDim)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // The prompt's bottom row, to the point: the chip with its line under it, and the button where Make it is.
-            HStack(alignment: .center, spacing: 5) {
-                VStack(alignment: .leading, spacing: 5) {
-                    chip
-                    PlanNote(text: note)
-                }
-                Spacer()
-                buttons()
-            }
-            .padding(.top, 11)
+            logo.padding(.bottom, 9)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.text)
+                .padding(.bottom, 4)
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.textDim)
+                .multilineTextAlignment(.center)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 12)
+            buttons()
         }
-        .frame(height: Self.height)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
     }
 }
 
-/// What should the AI make? Typed, or picked from a few ideas. Empty makes the best cut it can.
-private struct PromptForm: View {
-    @ObservedObject var model: EditorModel
-    @ObservedObject var ai: MagicAgent
-    let kind: MagicAgent.Kind
-    @Binding var request: String
-    let hasEdit: Bool
-    let go: () -> Void
-
+private enum CloudIdeas {
     private static let make: [Idea] = [
         ("Story", "book",
          "Make the best story you can from this footage: a clear beginning, middle and end, the strongest moments where they land hardest, and shots left to breathe where it matters."),
@@ -321,47 +463,8 @@ private struct PromptForm: View {
          "Pick the best music in my Media for this edit, cut so the music and pictures land together, keep voices clear over it, and fade in and out."),
     ]
 
-    private var placeholder: String {
-        hasEdit
-            ? "Describe what to change, or leave this empty and \(kind.name) will make the best video it can from your Media."
-            : "Describe the video you want, or leave this empty and \(kind.name) will make the best video it can from the clips and music in your Media."
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(hasEdit ? "What should change?" : "What should it make?")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                Spacer()
-                // Ideas fill the box, to send as they are or change first.
-                HStack(spacing: 5) {
-                    IdeasMenu(sections: (hasEdit ? [("Improve", Self.improve)] : []) + [("Create", Self.make), ("Sound", Self.sound)],
-                              use: use)
-                    HistoryMenu(model: model, use: use)
-                }
-            }
-            .padding(.bottom, 8)
-            PromptBox(model: model, text: $request, placeholder: placeholder, submit: go)
-                .padding(.bottom, 11)
-            HStack(alignment: .center, spacing: 5) {
-                // The model, and whose plan it uses, under it.
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 5) {
-                        AIChip(ai: ai)
-                        EffortChip(ai: ai, kind: kind)
-                    }
-                    PlanNote(text: "Uses your \(kind == .gemini ? "Google" : kind.name) plan")
-                }
-                Spacer()
-                PillButton(title: "Make it", prominent: true, action: go)
-                    // Return in the box sends (it's the box's, so the @ list can use it).
-            }
-        }
-    }
-
-    private func use(_ idea: String) {
-        request = idea
+    static func sections(hasEdit: Bool) -> [(String, [Idea])] {
+        (hasEdit ? [("Improve", improve)] : []) + [("Create", make), ("Sound", sound)]
     }
 }
 
@@ -549,7 +652,7 @@ private struct PlanNote: View {
     }
 }
 
-/// The prompt box. It's as tall as its text, three lines at least, up to three times that; past that it
+/// The prompt box. It's as tall as its text, five lines at least, up to ten; past that it
 /// scrolls. Return sends; ⇧Return adds a line. Typing `@` lists what to point at: the playhead, the
 /// selected clips, the in/out range and the files in Media.
 private struct PromptBox: View {
@@ -564,8 +667,8 @@ private struct PromptBox: View {
     @State private var picked = 0
     @State private var controller = MentionController()
 
-    static let baseHeight = 66.0
-    static let maxHeight = baseHeight * 3
+    static let baseHeight = 94.0
+    static let maxHeight = 180.0
     private static let font = Font.system(size: 12.5)
 
     private var height: Double { min(Self.maxHeight, max(Self.baseHeight, textHeight)) }
@@ -573,10 +676,10 @@ private struct PromptBox: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            box
             if !options.isEmpty {
                 MentionList(options: options, picked: picked) { accept($0) }
             }
+            box
         }
         // A new list (typed more, or what's on the timeline changed): the first row that can be picked.
         .onChange(of: options.map(\.id)) { _, _ in picked = options.firstIndex(where: \.enabled) ?? 0 }
@@ -608,9 +711,10 @@ private struct PromptBox: View {
                     }
                 }
             }
-            if let k = args.firstIndex(of: "--magic-type"), args.count > k + 1 {
+            if let k = args.firstIndex(of: "--magic-type"), args.count > k + 1, !text.hasSuffix(args[k + 1]) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    controller.textView?.insertText(args[k + 1], replacementRange: controller.textView?.selectedRange() ?? NSRange())
+                    guard let tv = controller.textView else { return }
+                    tv.insertText(args[k + 1], replacementRange: tv.selectedRange())
                 }
             }
         }
@@ -852,14 +956,14 @@ private struct MentionOption: Identifiable {
 
 private typealias MediaOption = MentionOption
 
-/// The `@` list under the box: arrows move, Return or Tab picks, a click picks.
+/// The `@` list above the box: arrows move, Return or Tab picks, a click picks.
 private struct MentionList: View {
     let options: [MentionOption]
     let picked: Int
     let pick: (MentionOption) -> Void
 
     private static let rowHeight = 25.0
-    private static let rows = 7
+    private static let rows = 5
 
     var body: some View {
         ScrollViewReader { scroller in
@@ -929,106 +1033,36 @@ private struct ChipLabel: View {
     }
 }
 
-/// The AI and its model, in one menu: a row for each AI shown in Magic (Settings › Magic) with its logo, its models
-/// in a submenu (or, not set up yet, picking it shows how), and Local. Picking one switches the popover to it.
-/// An AppKit menu, made by hand like Ideas and History.
-private struct AIChip: View {
+/// The AI's model.
+private struct ModelChip: View {
     @ObservedObject var ai: MagicAgent
-    /// With only Local to pick, the menu offers this: Settings › Magic, to add an AI.
-    var addModel: (() -> Void)? = nil
-    @State private var anchor = MenuAnchor()
+    let kind: MagicAgent.Kind
 
     var body: some View {
-        Button(action: open) {
-            HStack(spacing: 5) {
-                if let kind = ai.tab.kind {
-                    AppLogo(kind: kind, size: 13)
-                } else {
-                    Image(systemName: "apple.logo").font(.system(size: 10.5, weight: .semibold))
+        let options = ai.models(for: kind)
+        Menu {
+            Picker("Model", selection: Binding(
+                get: { ai.model(for: kind) },
+                set: { id in
+                    // Keep the effort if the new model has it.
+                    let e = ai.effort(for: kind)
+                    let option = options.first { $0.id == id }
+                    ai.setModel(id, effort: option?.efforts.contains(e) == true ? e : option?.defaultEffort ?? e, for: kind)
+                })) {
+                ForEach(options) { m in
+                    Text(m.name).badge(m.blurb.isEmpty ? nil : Text(m.blurb)).tag(m.id)
                 }
-                Text(title).font(.system(size: 11, weight: .medium))
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).opacity(0.7)
             }
-            .foregroundStyle(Theme.chip)
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background(Capsule().fill(Theme.ink.opacity(0.07)))
-            .contentShape(Capsule())
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            ChipLabel(title: ai.modelName(for: kind))
         }
+        .menuStyle(.button)
         .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
-        .background(AnchorView(anchor: anchor))
-        .help("Which AI and model makes the edit")
-    }
-
-    /// An AI's models, the one in use ticked.
-    private func modelsMenu(_ tab: MagicAgent.Tab, _ kind: MagicAgent.Kind) -> NSMenu {
-        let models = NSMenu()
-        models.autoenablesItems = false
-        let selected = ai.model(for: kind)
-        for m in ai.models(for: kind) {
-            models.addItem(ActionItem(m.name, checked: ai.tab == tab && selected == m.id) {
-                // Keep the effort if the new model has it.
-                let e = ai.effort(for: kind)
-                ai.setModel(m.id, effort: m.efforts.contains(e) ? e : m.defaultEffort, for: kind)
-                ai.tab = tab
-            })
-        }
-        return models
-    }
-
-    private func open() {
-        // Just one AI, set up: its models at once, with no AI to pick first.
-        if ai.shownTabs.count == 1, let tab = ai.shownTabs.first, let kind = tab.kind, ai.available.contains(kind) {
-            return anchor.popUp(modelsMenu(tab, kind))
-        }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        for tab in ai.shownTabs {
-            let row: NSMenuItem
-            if let kind = tab.kind {
-                if ai.available.contains(kind) {
-                    row = NSMenuItem(title: kind.name, action: nil, keyEquivalent: "")
-                    row.submenu = modelsMenu(tab, kind)
-                } else {
-                    row = ActionItem(kind.name) { ai.tab = tab }
-                }
-                row.attributedTitle = Self.titled(kind.name, AppLogo.menuIcon(kind))
-            } else {
-                row = ActionItem("Local") { ai.tab = .local }
-                let apple = NSImage(systemSymbolName: "apple.logo", accessibilityDescription: nil)?
-                    .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold).applying(.init(paletteColors: [.labelColor])))
-                row.attributedTitle = Self.titled("Local", apple)
-            }
-            row.state = ai.tab == tab ? .on : .off
-            menu.addItem(row)
-        }
-        if ai.shownTabs == [.local], let addModel {
-            menu.addItem(.separator())
-            menu.addItem(ActionItem("Add Model…", addModel))
-        }
-        anchor.popUp(menu)
-    }
-
-    /// A row's name with its logo in front, in the title itself: this menu doesn't draw items' own images.
-    private static func titled(_ name: String, _ icon: NSImage?) -> NSAttributedString {
-        let font = NSFont.menuFont(ofSize: 0)
-        let out = NSMutableAttributedString()
-        if let icon {
-            let a = NSTextAttachment()
-            a.image = icon
-            a.bounds = CGRect(x: 0, y: (font.capHeight - 16) / 2, width: 16, height: 16)
-            out.append(NSAttributedString(attachment: a))
-            out.append(NSAttributedString(string: "  "))
-        }
-        out.append(NSAttributedString(string: name))
-        out.addAttribute(.font, value: font, range: NSRange(location: 0, length: out.length))
-        return out
-    }
-
-    private var title: String {
-        guard let kind = ai.tab.kind else { return "Local" }
-        return ai.available.contains(kind) ? ai.modelName(for: kind) : kind.name
+        .help("Which \(kind.name) model makes the edit")
     }
 }
 
@@ -1064,10 +1098,8 @@ private struct EffortChip: View {
 }
 
 /// What the AI said when it finished: what it made, and anything it couldn't do.
-struct MagicNoteView: View {
+private struct MagicNoteView: View {
     let note: MagicAgent.Note
-    @ObservedObject var model: EditorModel
-    let close: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1095,36 +1127,7 @@ struct MagicNoteView: View {
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
-            HStack {
-                if note.changed {
-                    PillButton(title: "Undo", prominent: false) {
-                        close()
-                        model.undo()
-                    }
-                }
-                Spacer()
-                // Return closes it (given to the pill itself: one put around it doesn't reach its button).
-                PillButton(title: "Done", prominent: true, shortcut: .defaultAction, action: close)
-            }
         }
-        // Space plays and pauses, as it does in the edit, so the result can be watched straight away
-        // (the note stays up, Undo with it).
-        .background(
-            Button("") { model.togglePlay() }
-                .keyboardShortcut(.space, modifiers: [])
-                .opacity(0)
-                .allowsHitTesting(false)
-        )
-        // esc closes it too, like Done.
-        .background(
-            Button("", action: close)
-                .keyboardShortcut(.cancelAction)
-                .opacity(0)
-                .allowsHitTesting(false)
-        )
-        .padding(14)
-        .frame(width: 340)
-        .background(Theme.panel)
     }
 }
 
@@ -1133,6 +1136,8 @@ struct MagicNoteView: View {
 @MainActor
 enum LocalMagic {
     static func run(_ typedWithMarkers: String, model: EditorModel) {
+        guard !MagicAgent.shared.working, !MagicShow.isRunning else { return }
+        model.magicChat.begin(typedWithMarkers, tab: .local, model: model)
         // Markers named with @ are read as their times ("from @Jump to @Landing" is "from 0:12 to 0:18").
         let typed = MagicMention.markersAsTimes(typedWithMarkers, project: model.project)
         // What they're pointing at, before Magic locks the window and clears the selection; and the
@@ -1150,16 +1155,15 @@ enum LocalMagic {
         })
         let request = MagicMention.plain(typed, media: media, clips: MagicMention.clipLabels(model.project), folders: folders)
         let namedFolder = MagicMention.find(in: typed, media: media, folders: folders).contains { if case .folder = $0.mention { return true } else { return false } }
-        // No request: Local's own improvement, with the same note at the end (Undo, Done).
+        // No request: Local's own improvement, with the same note at the end.
         guard !request.isEmpty else {
             let started = Date()
             return MagicShow.start(model: model, fromMouse: false) { said, changed in
                 if CommandLine.arguments.contains("--magic-local") { logTitles(model) }
-                note(said, changed: changed, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
+                note(model, said, changed: changed, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
             }
         }
         let state = MagicState.shared
-        guard !state.busy, !MagicShow.isRunning else { return }
         state.busy = true
         state.status = "Reading your request"
         // The thinking show (Looking) while Apple's model reads it.
@@ -1335,6 +1339,7 @@ enum LocalMagic {
                 let a = EditroomAlert()
                 a.messageText = "Local couldn't read that"
                 a.informativeText = (error as? LocalBrain.Failure)?.message ?? error.localizedDescription
+                MagicChat.interrupt(a.informativeText)
                 a.runModal()
                 return
             }
@@ -1350,7 +1355,7 @@ enum LocalMagic {
                 }
                 guard let plan = pointedEdit.plan, !plan.tasks.isEmpty else {
                     MagicThinking.current?.end()
-                    MagicAgent.shared.note = MagicAgent.Note(agent: nil, text: pointedEdit.said, changed: false, detail: "On this Mac")
+                    model.magicChat.finish(MagicAgent.Note(agent: nil, text: pointedEdit.said, changed: false, detail: "On this Mac"), model: model)
                     return
                 }
                 let started = Date()
@@ -1368,11 +1373,11 @@ enum LocalMagic {
                     if CommandLine.arguments.contains("--magic-local") {
                         FileHandle.standardError.write("MAGIC LOCAL said: \(pointedEdit.said)\n".data(using: .utf8)!)
                     }
-                    note(pointedEdit.said, changed: true, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
+                    note(model, pointedEdit.said, changed: true, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
                 }
                 if !played {
                     model.mutate { q in for task in plan.tasks { task.edit.apply(&q, 1) } }
-                    note(pointedEdit.said, changed: true, detail: ["On this Mac"])
+                    note(model, pointedEdit.said, changed: true, detail: ["On this Mac"])
                 }
                 return
             }
@@ -1382,13 +1387,13 @@ enum LocalMagic {
                 let what = recipe.cannotDo.isEmpty ? "that" : recipe.cannotDo
                 // A question (not about the edit): Local only edits, so it says so and leaves the edit alone.
                 let question = request.contains("?") && recipe.cannotDo.isEmpty
-                MagicAgent.shared.note = MagicAgent.Note(agent: nil, text: question ? """
-                    Local only edits your video, so it left it as it was. To ask a question, use Claude or ChatGPT.
+                model.magicChat.finish(MagicAgent.Note(agent: nil, text: question ? """
+                    Local only edits your video, so it left it as it was. To ask a question, use Claude, ChatGPT or Antigravity.
                     """ : """
                     Local can't do \(what). It can change the length, the pace, the look, the music, the frame shape \
                     (vertical, square), and which files to use or take out, by name. For anything that needs \
-                    understanding what's in your shots, use Claude or ChatGPT.
-                    """, changed: false, detail: "On this Mac")
+                    understanding what's in your shots, use Claude, ChatGPT or Antigravity.
+                    """, changed: false, detail: "On this Mac"), model: model)
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL said: (nothing done) \(what)\n".data(using: .utf8)!)
                 }
@@ -1398,11 +1403,15 @@ enum LocalMagic {
             let captions = LocalCaptions.wantedWithCut(request)
             MagicShow.start(model: model, fromMouse: false, recipe: recipe) { said, changed in
                 // Captions asked for with the cut: put on the cut once it's made.
+                if captions && changed { state.busy = true }
                 Task { @MainActor in
+                    guard run == MagicShow.runID else { return }
                     var said = said
                     if captions, changed {
                         state.status = "Listening"
                         said += (said.isEmpty ? "" : " ") + (await LocalCaptions.addToCut(model: model))
+                        guard run == MagicShow.runID else { return }
+                        state.busy = false
                         state.status = nil
                     }
                     if CommandLine.arguments.contains("--magic-local") {
@@ -1410,7 +1419,7 @@ enum LocalMagic {
                         logTitles(model)
                         FileHandle.standardError.write("MAGIC LOCAL captions \(model.captionBlocks.count)\n".data(using: .utf8)!)
                     }
-                    note(said, changed: changed, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
+                    note(model, said, changed: changed, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
                 }
             }
         }
@@ -1421,7 +1430,7 @@ enum LocalMagic {
     private static func perform(_ outcome: LocalPointed.Outcome, model: EditorModel, run: Int) async {
         guard let plan = outcome.plan, !plan.tasks.isEmpty else {
             MagicThinking.current?.end()
-            MagicAgent.shared.note = MagicAgent.Note(agent: nil, text: outcome.said, changed: false, detail: "On this Mac")
+            model.magicChat.finish(MagicAgent.Note(agent: nil, text: outcome.said, changed: false, detail: "On this Mac"), model: model)
             return
         }
         let started = Date()
@@ -1440,11 +1449,11 @@ enum LocalMagic {
                 FileHandle.standardError.write("MAGIC LOCAL said: \(outcome.said)\n".data(using: .utf8)!)
                 logTitles(model)
             }
-            note(outcome.said, changed: true, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
+            note(model, outcome.said, changed: true, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
         }
         if !played {
             model.mutate { q in for task in plan.tasks { task.edit.apply(&q, 1) } }
-            note(outcome.said, changed: true, detail: ["On this Mac"])
+            note(model, outcome.said, changed: true, detail: ["On this Mac"])
         }
     }
 
@@ -1458,13 +1467,13 @@ enum LocalMagic {
         }
     }
 
-    /// The note on the Magic button once it's done: what it did, with Undo and Done.
-    private static func note(_ said: String, changed: Bool, detail: [String]) {
+    /// The result in chat once Local finishes.
+    private static func note(_ model: EditorModel, _ said: String, changed: Bool, detail: [String]) {
         if CommandLine.arguments.contains("--magic") {
             FileHandle.standardError.write("MAGIC NOTE \(changed ? "changed" : "unchanged"): \(said)\n".data(using: .utf8)!)
         }
-        MagicAgent.shared.note = MagicAgent.Note(agent: nil, text: said, changed: changed,
-                                                detail: detail.filter { !$0.isEmpty }.joined(separator: " · "))
+        model.magicChat.finish(MagicAgent.Note(agent: nil, text: said, changed: changed,
+                                                detail: detail.filter { !$0.isEmpty }.joined(separator: " · ")), model: model)
     }
 }
 

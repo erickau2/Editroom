@@ -4,6 +4,7 @@ import AppKit
 struct ContentView: View {
     @ObservedObject var model: EditorModel
     @ObservedObject private var layout = PanelLayout.shared
+    @AppStorage("magicEnabled") private var magicEnabled = true
     @State private var dropTargeted = false
     /// While Magic works the editor is locked: nothing under the mouse reacts (hover, scrubbing).
     @ObservedObject private var magic = MagicState.shared
@@ -12,45 +13,67 @@ struct ContentView: View {
     /// A new theme rebuilds the editor's views, so every colour is read again.
     @ObservedObject private var themes = ThemeStore.shared
 
+    private func editor(frame: CGRect, width: CGFloat, chat: Bool) -> some View {
+        // Keep the viewer usable on smaller screens. Closing chat restores the previous panel sizes.
+        let showInspector = !chat || width >= 940
+        let libraryLimit = chat ? min(440, width - (showInspector ? InspectorView.width : 0) - 420) : 440
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                LibraryView(model: model, media: model.media)
+                    .frame(width: min(layout.libraryWidth, libraryLimit))
+                    // `--library-width N` (testing): the Media panel that wide.
+                    .onAppear {
+                        let args = CommandLine.arguments
+                        if let k = args.firstIndex(of: "--library-width"), args.count > k + 1, let w = Double(args[k + 1]) {
+                            layout.libraryWidth = min(440, max(190, w))
+                        }
+                    }
+                    .background(MagicAnchor(key: "library"))
+                Splitter(vertical: true) { x in
+                    layout.libraryWidth = min(libraryLimit, max(190, x - frame.minX))
+                }
+                PreviewView(model: model)
+                if showInspector {
+                    Hairline(vertical: true)
+                    InspectorView(model: model)
+                        .frame(width: InspectorView.width)
+                        .background(MagicAnchor(key: "inspector"))
+                }
+            }
+            .allowsHitTesting(!locked)
+            Splitter(vertical: false) { y in
+                layout.timelineHeight = min(max(200, frame.height - 240), max(170, frame.maxY - y))
+            }
+            TimelinePanel(model: model)
+                .frame(height: min(layout.timelineHeight, max(170, frame.height - 240)))
+                .allowsHitTesting(!locked)
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             let frame = geo.frame(in: .global)
             if model.viewerOnly {
                 PreviewView(model: model)
             } else {
-            VStack(spacing: 0) {
+                let chat = layout.magicOpen && magicEnabled
+                let width = chat ? layout.chatWidth(layout.magicWidth, in: frame.width) : 0
+                let room = frame.width - (chat ? width + 1 : 0)
                 HStack(spacing: 0) {
-                    LibraryView(model: model, media: model.media)
-                        .frame(width: layout.libraryWidth)
-                        // `--library-width N` (testing): the Media panel that wide.
-                        .onAppear {
-                            let args = CommandLine.arguments
-                            if let k = args.firstIndex(of: "--library-width"), args.count > k + 1, let w = Double(args[k + 1]) {
-                                layout.libraryWidth = min(440, max(190, w))
-                            }
+                    editor(frame: frame, width: room, chat: chat)
+                        .frame(width: room)
+                    if chat {
+                        Splitter(vertical: true) { x in
+                            layout.magicWidth = layout.chatWidth(frame.maxX - x, in: frame.width)
                         }
-                        .background(MagicAnchor(key: "library"))
-                    Splitter(vertical: true) { x in
-                        layout.libraryWidth = min(440, max(190, x - frame.minX))
+                        MagicPanel(model: model, chat: model.magicChat) { layout.magicOpen = false }
+                            .frame(width: width)
                     }
-                    PreviewView(model: model)
-                    Hairline(vertical: true)
-                    InspectorView(model: model)
-                        .frame(width: InspectorView.width)
-                        .background(MagicAnchor(key: "inspector"))
                 }
-                .allowsHitTesting(!locked)
-                Splitter(vertical: false) { y in
-                    layout.timelineHeight = min(max(200, geo.size.height - 240), max(170, frame.maxY - y))
-                }
-                TimelinePanel(model: model)
-                    .frame(height: min(layout.timelineHeight, max(170, geo.size.height - 240)))
-                    .allowsHitTesting(!locked)
-            }
-            // A Media item being scrubbed when Magic starts lets the viewer go back.
-            .onChange(of: locked) { _, now in if now { model.sourcePreview.clear() } }
-            // A hairline under the title bar.
-            .overlay(alignment: .top) { Hairline(solid: true) }
+                // A Media item being scrubbed when Magic starts lets the viewer go back.
+                .onChange(of: locked) { _, now in if now { model.sourcePreview.clear() } }
+                // A hairline under the title bar.
+                .overlay(alignment: .top) { Hairline(solid: true) }
             }
         }
         .id(themes.look)
@@ -115,7 +138,7 @@ struct WindowRoot: View {
                             .padding(.trailing, 14)
                         ExportProgressPill(queue: model.exports)
                         if magicEnabled {
-                            MagicButton(model: model)
+                            MagicButton()
                                 .padding(.trailing, 8)
                         }
                         PillButton(title: "Export", prominent: true) { model.showExport = true }
@@ -162,6 +185,12 @@ enum KeyCommands {
         if keys.recording != nil { return false }
         // While the magic show runs, keys are handled by the show (any key skips to the end).
         if MagicShow.isRunning { return false }
+        // Before the animation starts (or with animations off), Escape still stops a chat request.
+        if e.keyCode == 53, window === TimelineCanvas.current?.window, MagicAgent.shared.working,
+           MagicState.shared.stage == nil {
+            MagicShow.stopAll()
+            return true
+        }
         let combo = KeyCombo(event: e)
         if let responder = window.firstResponder, responder is NSText {
             // Plain keys that are also menu shortcuts (S, R, K, ⌫…) would be taken by the menu before the
@@ -270,17 +299,14 @@ extension ToolbarContent {
 }
 
 
-/// Starts the magic edit. With Claude or ChatGPT on this Mac, it asks what to make first, the AI works
-/// it out in the background, and the swarm plays it onto the timeline. Without one, the swarm builds a
-/// cut on its own. While the AI works, a click stops it.
+/// Toggles the docked conversation. While Magic works, a click stops it.
 struct MagicButton: View {
-    @ObservedObject var model: EditorModel
+    @ObservedObject private var layout = PanelLayout.shared
     @ObservedObject var state = MagicState.shared
     @ObservedObject var ai = MagicAgent.shared
     @ObservedObject var connections = AgentConnect.shared
     @State private var hovering = false
 
-    private var hasMedia: Bool { model.project.assets.contains { $0.kind != .audio } || !model.project.clips.isEmpty }
     /// What Magic is doing, shown beside the button ("Looking at kareoke", "Analyzing 3 of 5", "Editing");
     /// the button itself names who is working.
     private var status: String? {
@@ -307,7 +333,7 @@ struct MagicButton: View {
     private var offerStop: Bool { working && hovering }
     /// Anything Magic is doing that Stop (or esc) can stop: an AI working, Local reading or studying, the
     /// thinking show, or the swarm.
-    private var working: Bool { ai.running || state.busy || state.stage != nil }
+    private var working: Bool { ai.working }
 
     /// One of the button's faces.
     private func face(_ text: String, spinning: Bool = false, icon: String = "wand.and.sparkles") -> some View {
@@ -350,8 +376,7 @@ struct MagicButton: View {
             if working { MagicShow.stopAll() }
             else {
                 connections.refresh()
-                ai.note = nil
-                ai.asking = true
+                layout.magicOpen.toggle()
             }
         } label: {
             ZStack {
@@ -381,14 +406,13 @@ struct MagicButton: View {
             .padding(.horizontal, 11)
             .frame(height: 26)
             .fixedSize()
-            .background(Capsule().fill(Theme.ink.opacity(hovering ? 0.14 : 0.08)))
+            .background(Capsule().fill(Theme.ink.opacity(hovering || layout.magicOpen ? 0.16 : 0.08)))
             .overlay(Capsule().strokeBorder(Theme.ink.opacity(0.05)))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .background(MagicAnchor(key: "magicButton"))
-        .disabled(!working && (!hasMedia || MagicShow.isRunning))
-        .opacity(hasMedia || working ? 1 : 0.4)
+        .disabled(!working && MagicShow.isRunning)
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
         // Which AIs are connected can change in AI Agents or in the apps themselves.
@@ -396,21 +420,6 @@ struct MagicButton: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             connections.refresh()
         }
-        .help(working ? "Stop Magic (esc)" : !hasMedia ? "Import some clips first"
-              : "Magic: have Claude or ChatGPT edit, or make a quick cut")
-        // One popover: what to make, or what the AI said when it finished.
-        .popover(isPresented: Binding(get: { ai.asking || ai.note != nil },
-                                      set: { if !$0 { ai.asking = false; ai.note = nil } }), arrowEdge: .bottom) {
-            Group {
-                if let note = ai.note {
-                    MagicNoteView(note: note, model: model) { ai.note = nil }
-                } else {
-                    MagicPopover(model: model, ai: ai) { ai.asking = false }
-                }
-            }
-            // The whole popover, arrow included, in the panel colour: otherwise its lighter system
-            // background flickers through at the top while it resizes.
-            .presentationBackground(Theme.panel)
-        }
+        .help(working ? "Stop Magic (esc)" : layout.magicOpen ? "Hide Magic chat" : "Show Magic chat")
     }
 }
