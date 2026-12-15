@@ -598,7 +598,7 @@ final class MagicAgent: ObservableObject {
     }
 
     private func start(request: String, with kind: Kind, model: EditorModel, pointers given: MagicPointers?) {
-        guard !running, !MagicShow.isRunning else { return }
+        guard !working, !MagicShow.isRunning else { return }
         if given == nil {
             model.magicChat.begin(request, tab: kind.tab, model: model)
         }
@@ -611,11 +611,10 @@ final class MagicAgent: ObservableObject {
         }
         guard let cli = kind.cli else { return MagicChat.interrupt("Couldn't find \(kind.name) on this Mac.") }
         self.model = model
-        // What they're pointing at, before Magic locks the window and clears the selection.
+        // Capture the selection and project together before sign-in.
         let pointers = given ?? MagicPointers.now(model)
         lastRun = (request, kind, pointers)
-        // Nothing plays while the AI works out the edit.
-        model.pause()
+        let snapshot = model.project
         stopped = false
         running = true
         agent = kind
@@ -643,14 +642,12 @@ final class MagicAgent: ObservableObject {
                 MagicChat.interrupt("Magic lost its connection. Try again.")
                 return done()
             }
-            let d = MCPDraft.open(model.project, model: model)
+            let d = MCPDraft.open(snapshot, model: model)
             d.playhead = pointers.playhead
             draft = d
             status = "\(kind.name) is thinking"
-            // The thinking show, driven by its tool calls (see MCPHandler).
-            MagicThinking.begin(model: model, name: kind.name, color: MCPTools.color(for: kind.name))
             runDetail = modelLabel(for: kind)
-            let brief = Self.brief(request: request, project: model.project, pointers: pointers,
+            let brief = Self.brief(request: request, project: snapshot, pointers: pointers,
                                    context: model.magicChat.context(for: kind))
             launch(kind, cli, url: "\(endpoint)?draft=\(d.token)", brief: brief)
         }
@@ -1045,29 +1042,11 @@ final class MagicAgent: ObservableObject {
             model.magicChat.finish(Note(agent: kind, text: said.isEmpty ? "\(kind.name) didn't change anything." : said, changed: false, detail: noteDetail), model: model)
             return
         }
-        // Played onto the timeline as it is now (in case it changed while the AI was thinking).
-        // Shown as its result (every new clip flying in at once, like Local), not step by step as it worked.
-        let plan = MCPDraft.resultPlan(base: model.project, edits: edits)
-        log("MAGIC AI playing \(plan.tasks.count) edits")
+        guard let draft else { return }
         let detail = noteDetail
-        let play = { [weak self] in
-            guard self?.stopped == false else { return }
-            // The same multicolour swarm as Local's: who made it is said before (the thinking show) and after (the note).
-            let shown = MagicShow.play(model: model, plan: plan) {
-                model.magicChat.finish(Note(agent: kind, text: said, changed: true, detail: detail), model: model)
-            }
-            if !shown {
-                model.mutate { p in for e in edits { e.apply(&p, 1) } }
-                model.magicChat.finish(Note(agent: kind, text: said, changed: true, detail: detail), model: model)
-            }
+        MagicReview.offer(model, base: draft.base, result: draft.project, summary: said) {
+            model.magicChat.finish(Note(agent: kind, text: said, changed: true, detail: detail), model: model)
         }
-        // The thinking show hands over to the swarm, which sets off as it fades: the timeline laid out
-        // for the finished cut first, so the sketched clips move with it to where they'll land.
-        if let thinking = MagicThinking.current {
-            MagicShow.fit(model: model, plan: plan)
-            thinking.handOver()
-        }
-        play()
     }
 
     private var noteDetail: String {

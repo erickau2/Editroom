@@ -1140,7 +1140,7 @@ enum LocalMagic {
         model.magicChat.begin(typedWithMarkers, tab: .local, model: model)
         // Markers named with @ are read as their times ("from @Jump to @Landing" is "from 0:12 to 0:18").
         let typed = MagicMention.markersAsTimes(typedWithMarkers, project: model.project)
-        // What they're pointing at, before Magic locks the window and clears the selection; and the
+        // Capture what they are pointing at before background work starts; and the
         // request in plain words for Apple's model ("@selected" reads "the selected clips").
         let pointers = MagicPointers.now(model)
         let media = model.project.assets
@@ -1166,14 +1166,13 @@ enum LocalMagic {
         let state = MagicState.shared
         state.busy = true
         state.status = "Reading your request"
-        // The thinking show (Looking) while Apple's model reads it.
-        MagicThinking.begin(model: model, name: "Local", color: NSColor(white: 0.95, alpha: 1))
+        let snapshot = model.project
         let run = MagicShow.runID
         Task {
             // Pauses in the talking: from what's said (heard on this Mac), not from Apple's reading of the request.
             if LocalSpeech.asks(request) {
                 state.status = "Listening"
-                let p = model.project
+                let p = snapshot
                 let found = MagicMention.find(in: typed, media: p.assets, clips: MagicMention.clipLabels(p))
                 var only = Set(found.compactMap { m -> UUID? in if case .clip(let id) = m.mention { return id } else { return nil } })
                 if found.contains(where: { $0.mention == .selected }) || typed.lowercased().contains("selected") { only.formUnion(pointers.selected) }
@@ -1184,26 +1183,26 @@ enum LocalMagic {
                 }
                 state.busy = false
                 state.status = nil
-                let outcome = LocalSpeech.plan(project: model.project, only: only.isEmpty ? nil : only) { model.media.transcript($0) }
+                let outcome = LocalSpeech.plan(project: snapshot, only: only.isEmpty ? nil : only) { model.media.transcript($0) }
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL speech: \(outcome.said) (\(outcome.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                await perform(outcome, model: model, run: run)
+                perform(outcome, model: model, base: snapshot)
                 return
             }
             // A zoom on a shot ("@selected add a zoom", "push in"): before adding clips, so "add" here isn't a new clip.
             if LocalZoom.asks(request) {
                 state.busy = false
                 state.status = nil
-                let outcome = LocalZoom.plan(request: typed, pointers: pointers, project: model.project)
+                let outcome = LocalZoom.plan(request: typed, pointers: pointers, project: snapshot)
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL zoom: \(outcome.said) (\(outcome.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                await perform(outcome, model: model, run: run)
+                perform(outcome, model: model, base: snapshot)
                 return
             }
             // More than one thing asked ("add @Beach to the end, add captions and a title"): all of them, in turn.
-            let parts = LocalCombined.parts(request, project: model.project)
+            let parts = LocalCombined.parts(request, project: snapshot)
             if parts.count > 1 {
                 let outcome = await LocalCombined.plan(parts, request: request, typed: typed, pointers: pointers, model: model) {
                     state.status = "Listening"
@@ -1214,12 +1213,12 @@ enum LocalMagic {
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL combined \(parts): \(outcome.said) (\(outcome.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                await perform(outcome, model: model, run: run)
+                perform(outcome, model: model, base: snapshot)
                 return
             }
             // Captions from what's said (heard on this Mac first), or taking them off.
-            if LocalCaptions.asks(request, project: model.project) {
-                let p = model.project
+            if LocalCaptions.asks(request, project: snapshot) {
+                let p = snapshot
                 if !LocalCaptions.removes(request) {
                     state.status = "Listening"
                     for c in p.clips where LocalCaptions.targets(pointers: pointers, project: p).contains(c.id) {
@@ -1229,50 +1228,50 @@ enum LocalMagic {
                 }
                 state.busy = false
                 state.status = nil
-                let outcome = LocalCaptions.plan(request: request, pointers: pointers, project: model.project) { model.media.transcript($0.id) }
+                let outcome = LocalCaptions.plan(request: request, pointers: pointers, project: snapshot) { model.media.transcript($0.id) }
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL captions: \(outcome.said) (\(outcome.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                await perform(outcome, model: model, run: run)
+                perform(outcome, model: model, base: snapshot)
                 return
             }
             // Clips added to the edit that's there: at the end, or the start.
-            if LocalAdd.asks(request, project: model.project) {
+            if LocalAdd.asks(request, project: snapshot) {
                 state.busy = false
                 state.status = nil
-                let outcome = LocalAdd.plan(request: request, typed: typed, pointers: pointers, project: model.project)
+                let outcome = LocalAdd.plan(request: request, typed: typed, pointers: pointers, project: snapshot)
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL add: \(outcome.said) (\(outcome.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                await perform(outcome, model: model, run: run)
+                perform(outcome, model: model, base: snapshot)
                 return
             }
             // A title on the edit that's there: at the start, the end or the playhead, nothing else changed.
-            if LocalTitle.asks(request, project: model.project) {
+            if LocalTitle.asks(request, project: snapshot) {
                 state.busy = false
                 state.status = nil
-                let outcome = LocalTitle.plan(request: request, playhead: pointers.playhead, project: model.project)
+                let outcome = LocalTitle.plan(request: request, playhead: pointers.playhead, project: snapshot)
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL title: \(outcome.said) (\(outcome.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                await perform(outcome, model: model, run: run)
+                perform(outcome, model: model, base: snapshot)
                 return
             }
             // Speed ramps: a slow-motion moment, or ramping into the cuts.
             if LocalRamp.asks(request) {
                 state.busy = false
                 state.status = nil
-                let outcome = LocalRamp.plan(request: typed, pointers: pointers, project: model.project)
+                let outcome = LocalRamp.plan(request: typed, pointers: pointers, project: snapshot)
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL ramp: \(outcome.said) (\(outcome.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                await perform(outcome, model: model, run: run)
+                perform(outcome, model: model, base: snapshot)
                 return
             }
             var recipe: LocalRecipe
             do {
                 recipe = try await LocalBrain.recipe(for: request, media: media, pointed: pointed,
-                                                     hasEdit: model.project.clips.contains { $0.kind == .video || $0.kind == .image },
+                                                     hasEdit: snapshot.clips.contains { $0.kind == .video || $0.kind == .image },
                                                      folder: namedFolder,
                                                      shows: { model.media.sceneTags($0) })
                 // Stopped while it was reading: nothing to do.
@@ -1299,15 +1298,15 @@ enum LocalMagic {
                 if LocalBrain.wantsLevels(request) {
                     recipe.levelAudio = true
                     // Every audio clip on a track that's on, measured now, so they all read the same on the output meters.
-                    let clips = model.project.clips.filter { c in
-                        c.kind == .audio && !model.project.isLocked(c.trackID) && (model.project.track(c.trackID)?.muted != true)
+                    let clips = snapshot.clips.filter { c in
+                        c.kind == .audio && !snapshot.isLocked(c.trackID) && (snapshot.track(c.trackID)?.muted != true)
                     }
                     recipe.levelGains = model.levelGains(of: clips, matchOutput: true)
                     recipe.levelSilent = Array(Set(clips.filter { recipe.levelGains[$0.id] == nil }
-                        .compactMap { model.project.asset($0.assetID ?? UUID())?.name })).sorted()
+                        .compactMap { snapshot.asset($0.assetID ?? UUID())?.name })).sorted()
                     if CommandLine.arguments.contains("--magic-local") {
                         let said = clips.map { c in
-                            let name = model.project.asset(c.assetID ?? UUID())?.name ?? "?"
+                            let name = snapshot.asset(c.assetID ?? UUID())?.name ?? "?"
                             let level = AudioLevels.envelopeDB(c, media: model.media).map { String(format: "%.1f", $0) } ?? "none"
                             let peak = AudioLevels.peakDB(c, media: model.media).map { String(format: "%.1f", $0) } ?? "none"
                             return "\(name)@\(String(format: "%.1f", c.start)) level \(level) peak \(peak) gain \(c.gainDB) -> \(recipe.levelGains[c.id].map { String(format: "%.1f", $0) } ?? "-")"
@@ -1349,36 +1348,11 @@ enum LocalMagic {
             state.busy = false
             state.status = nil
             // About the selected clips, the playhead or the in/out range: just that, directly.
-            if let pointedEdit = LocalPointed.plan(request: typed, recipe: recipe, pointers: pointers, project: model.project) {
+            if let pointedEdit = LocalPointed.plan(request: typed, recipe: recipe, pointers: pointers, project: snapshot) {
                 if CommandLine.arguments.contains("--magic-local") {
                     FileHandle.standardError.write("MAGIC LOCAL pointed: \(pointedEdit.said) (\(pointedEdit.plan?.tasks.count ?? 0) edits)\n".data(using: .utf8)!)
                 }
-                guard let plan = pointedEdit.plan, !plan.tasks.isEmpty else {
-                    MagicThinking.current?.end()
-                    model.magicChat.finish(MagicAgent.Note(agent: nil, text: pointedEdit.said, changed: false, detail: "On this Mac"), model: model)
-                    return
-                }
-                let started = Date()
-                if let thinking = MagicThinking.current {
-                    MagicShow.fit(model: model, plan: plan)
-                    var final = plan.base
-                    for task in plan.tasks { task.edit.apply(&final, 1) }
-                    thinking.plan(final)
-                    let hold = min(2.0, max(0.8, thinking.secondsUntilDrawn + 0.35))
-                    try? await Task.sleep(nanoseconds: UInt64(hold * 1e9))
-                    guard run == MagicShow.runID else { return }
-                    thinking.handOver()
-                }
-                let played = MagicShow.play(model: model, plan: plan) {
-                    if CommandLine.arguments.contains("--magic-local") {
-                        FileHandle.standardError.write("MAGIC LOCAL said: \(pointedEdit.said)\n".data(using: .utf8)!)
-                    }
-                    note(model, pointedEdit.said, changed: true, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
-                }
-                if !played {
-                    model.mutate { q in for task in plan.tasks { task.edit.apply(&q, 1) } }
-                    note(model, pointedEdit.said, changed: true, detail: ["On this Mac"])
-                }
+                perform(pointedEdit, model: model, base: snapshot)
                 return
             }
             // Nothing in it Local can do (and it isn't just "make it better"): say so, edit nothing.
@@ -1401,58 +1375,19 @@ enum LocalMagic {
             }
             let started = Date()
             let captions = LocalCaptions.wantedWithCut(request)
-            MagicShow.start(model: model, fromMouse: false, recipe: recipe) { said, changed in
-                // Captions asked for with the cut: put on the cut once it's made.
-                if captions && changed { state.busy = true }
-                Task { @MainActor in
-                    guard run == MagicShow.runID else { return }
-                    var said = said
-                    if captions, changed {
-                        state.status = "Listening"
-                        said += (said.isEmpty ? "" : " ") + (await LocalCaptions.addToCut(model: model))
-                        guard run == MagicShow.runID else { return }
-                        state.busy = false
-                        state.status = nil
-                    }
-                    if CommandLine.arguments.contains("--magic-local") {
-                        FileHandle.standardError.write("MAGIC LOCAL said: \(said)\n".data(using: .utf8)!)
-                        logTitles(model)
-                        FileHandle.standardError.write("MAGIC LOCAL captions \(model.captionBlocks.count)\n".data(using: .utf8)!)
-                    }
-                    note(model, said, changed: changed, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
-                }
+            MagicShow.start(model: model, fromMouse: false, recipe: recipe, snapshot: snapshot, captions: captions) { said, changed in
+                note(model, said, changed: changed, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
             }
         }
     }
 
-    /// Plays a ready-made Local edit with the thinking show's sketch and the swarm, then its note; or just
-    /// the note, when there's nothing to change.
-    private static func perform(_ outcome: LocalPointed.Outcome, model: EditorModel, run: Int) async {
+    private static func perform(_ outcome: LocalPointed.Outcome, model: EditorModel, base: Project) {
         guard let plan = outcome.plan, !plan.tasks.isEmpty else {
             MagicThinking.current?.end()
             model.magicChat.finish(MagicAgent.Note(agent: nil, text: outcome.said, changed: false, detail: "On this Mac"), model: model)
             return
         }
-        let started = Date()
-        if let thinking = MagicThinking.current {
-            MagicShow.fit(model: model, plan: plan)
-            var final = plan.base
-            for task in plan.tasks { task.edit.apply(&final, 1) }
-            thinking.plan(final)
-            let hold = min(2.0, max(0.8, thinking.secondsUntilDrawn + 0.35))
-            try? await Task.sleep(nanoseconds: UInt64(hold * 1e9))
-            guard run == MagicShow.runID else { return }
-            thinking.handOver()
-        }
-        let played = MagicShow.play(model: model, plan: plan) {
-            if CommandLine.arguments.contains("--magic-local") {
-                FileHandle.standardError.write("MAGIC LOCAL said: \(outcome.said)\n".data(using: .utf8)!)
-                logTitles(model)
-            }
-            note(model, outcome.said, changed: true, detail: ["On this Mac", "\(Int(Date().timeIntervalSince(started).rounded()))s"])
-        }
-        if !played {
-            model.mutate { q in for task in plan.tasks { task.edit.apply(&q, 1) } }
+        MagicReview.offer(model, base: base, plan: plan, summary: outcome.said) {
             note(model, outcome.said, changed: true, detail: ["On this Mac"])
         }
     }

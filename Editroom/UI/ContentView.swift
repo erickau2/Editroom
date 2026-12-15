@@ -76,6 +76,11 @@ struct ContentView: View {
                 .overlay(alignment: .top) { Hairline(solid: true) }
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if let review = magic.review, review.owner === model {
+                MagicReviewBar(review: review, model: model).id(review.id).background(Theme.bg)
+            }
+        }
         .id(themes.look)
         .background(Theme.bg)
         // Files dropped anywhere the timeline or library doesn't handle them are imported.
@@ -326,6 +331,7 @@ struct MagicButton: View {
     private static func clipped(_ s: String) -> String { s.count > 40 ? String(s.prefix(39)) + "…" : s }
     /// Who's working, in the button: Claude or ChatGPT, or Local for Editroom's own cut.
     private var worker: String? {
+        if state.review != nil { return "Magic" }
         if ai.running { return ai.agent?.name }
         return state.busy || state.stage != nil ? "Local" : nil
     }

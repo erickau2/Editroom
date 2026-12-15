@@ -58,6 +58,7 @@ enum MagicAnchors {
 @MainActor
 final class MagicState: ObservableObject {
     static let shared = MagicState()
+    @Published var review: MagicReview?
     @Published var busy = false
     @Published var status: String?
     /// The thinking show's stage ("Looking", "Analyzing", "Thinking"), or "Editing" during the swarm.
@@ -114,7 +115,8 @@ final class MagicShow: NSObject {
     /// Stop (the Magic button) or esc: whatever Magic is doing stops. While it's still working out the
     /// edit nothing has changed; mid-edit, everything the swarm has done so far is put back.
     static func stopAll() {
-        MagicChat.interrupt("Stopped.")
+        MagicChat.interrupt(MagicState.shared.review == nil ? "Stopped." : "Draft discarded.")
+        MagicState.shared.review = nil
         runID += 1
         if let show = current, !show.agentMode { show.abort() }
         MagicAgent.shared.stop()
@@ -180,11 +182,11 @@ final class MagicShow: NSObject {
     /// mouse was when this was called; otherwise from the Magic button.
     /// `recipe` is what the person asked for in the Local tab (read by Apple's on-device model); `done` gets
     /// a sentence on what changed (and anything it couldn't do) once the show is over, and whether it changed anything.
-    static func start(model: EditorModel, fromMouse: Bool, recipe: LocalRecipe = .plain, done: ((String, Bool) -> Void)? = nil) {
+    static func start(model: EditorModel, fromMouse: Bool, recipe: LocalRecipe = .plain, snapshot: Project? = nil, captions: Bool = false, done: ((String, Bool) -> Void)? = nil) {
         let state = MagicState.shared
         guard current == nil, !state.busy, let canvas = TimelineCanvas.current, let window = canvas.window else { return }
         let click = fromMouse ? window.mouseLocationOutsideOfEventStream : nil
-        let project = model.project
+        let project = snapshot ?? model.project
         let offline = Set(project.assets.filter { model.media.isOffline($0) }.map(\.id))
         // With an edit on the timeline, Magic improves that edit (its shots, its song) rather than
         // starting over from the whole library.
@@ -222,7 +224,7 @@ final class MagicShow: NSObject {
         state.busy = true
         state.status = nil
         // The thinking show while it studies the clips (one already running, for a request being read, carries on).
-        let thinking = MagicThinking.current ?? MagicThinking.begin(model: model, name: "Local", color: NSColor(white: 0.95, alpha: 1))
+        let thinking = done != nil ? nil : MagicThinking.begin(model: model, name: "Local", color: NSColor(white: 0.95, alpha: 1))
         thinking?.look()
         let visualIDs = Set(visuals.map(\.id))
         let run = runID
@@ -279,7 +281,7 @@ final class MagicShow: NSObject {
             var notes = recipe.cannotDo.isEmpty ? [] : [recipe.cannotDo]
             if improving {
                 let analyses = Dictionary(found.clips.map { ($0.0.id, $0.1) }, uniquingKeysWith: { a, _ in a })
-                let outcome = LocalImprover.plan(project: model.project, analyses: analyses, music: found.music?.1,
+                let outcome = LocalImprover.plan(project: project, analyses: analyses, music: found.music?.1,
                                                  recipe: recipe, newSong: newSong)
                 plan = outcome.flatMap { $0.plan.tasks.isEmpty ? nil : $0.plan }
                 said = outcome.map { o in
@@ -292,8 +294,8 @@ final class MagicShow: NSObject {
                     FileHandle.standardError.write("MAGIC IMPROVE \(outcome?.summary ?? "nothing to change") (\(outcome?.plan.tasks.count ?? 0) edits) recipe: \(recipe.summary)\n".data(using: .utf8)!)
                 }
             } else {
-                let decision = AutoPlanner.decide(project: model.project, clips: found.clips, music: found.music, recipe: recipe)
-                plan = decision.flatMap { Choreographer.plan(project: model.project, decision: $0) }
+                let decision = AutoPlanner.decide(project: project, clips: found.clips, music: found.music, recipe: recipe)
+                plan = decision.flatMap { Choreographer.plan(project: project, decision: $0) }
                 if let decision {
                     let length = decision.shots.reduce(0) { $0 + $1.duration }
                     said = Self.madeNote(decision, length: length, recipe: recipe)
@@ -331,6 +333,20 @@ final class MagicShow: NSObject {
                 state.status = nil
                 MagicThinking.current?.end()
                 if let done, plan == nil { done(said.isEmpty ? "Magic couldn't find anything to make a cut from." : said, false) } else { NSSound.beep() }
+                return
+            }
+            if let done {
+                var result = plan.base
+                for task in plan.tasks { task.edit.apply(&result, 1) }
+                if captions {
+                    state.status = "Listening"
+                    let message = await LocalCaptions.addToCut(model: model, project: &result)
+                    guard run == runID else { return }
+                    said += " " + message
+                }
+                MagicReview.offer(model, base: project, result: result, summary: said) {
+                    done(said, true)
+                }
                 return
             }
             // Spawn from the click if it was quick; after a wait (or after the thinking show), from the button.

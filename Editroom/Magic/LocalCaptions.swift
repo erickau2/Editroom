@@ -22,17 +22,16 @@ enum LocalCaptions {
     }
 
     /// Captions everyone talking in the edit as it is now (heard first), in the same undo step as the cut. Says what it did.
-    static func addToCut(model: EditorModel) async -> String {
+    static func addToCut(model: EditorModel, project p: inout Project) async -> String {
         let run = MagicShow.runID
-        let p = model.project
         let targets = p.unlocked(p.defaultCaptionTargets)
         guard !targets.isEmpty else { return "No one talks in the cut, so there are no captions." }
         for c in p.clips where targets.contains(c.id) {
             if let id = c.assetID, let url = model.media.soundURL(id) { _ = await Transcripts.shared.ready(url, limit: 60) }
         }
-        guard run == MagicShow.runID, model.project == p else { return "Skipped captions because the edit changed." }
-        model.amendLastStep { $0.addCaptions(targets) }
-        let count = model.captionBlocks.count
+        guard run == MagicShow.runID else { return "Skipped captions because the edit changed." }
+        p.addCaptions(targets)
+        let count = CaptionLayout.blocks(p) { model.media.transcript($0.id) }.count
         return count == 0 ? "Added a caption track, but no speech was heard in the cut."
             : "Captioned what's said: \(count) caption\(count == 1 ? "" : "s")."
     }

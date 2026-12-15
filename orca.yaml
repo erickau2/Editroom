@@ -1,0 +1,11 @@
+setupAgentStartupPolicy: wait-for-setup
+scripts:
+  setup: |
+    set -eu
+    xcodebuild -version
+    test -x Vendor/ffmpeg/ffmpeg
+    xcodebuild -resolvePackageDependencies -project Editroom.xcodeproj -scheme Editroom -derivedDataPath "$PWD/DerivedData"
+  run: |
+    set -eu
+    xcodebuild -project Editroom.xcodeproj -scheme Editroom -configuration Debug -destination 'platform=macOS' -derivedDataPath "$PWD/DerivedData" -jobs 4 CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
+    open -n "$PWD/DerivedData/Build/Products/Debug/Editroom.app"

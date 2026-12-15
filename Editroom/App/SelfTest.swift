@@ -9,6 +9,14 @@ import VideoToolbox
 enum SelfTest {
     nonisolated static func runIfRequested() {
         let args = CommandLine.arguments
+        if args.contains("--magic-review-test") {
+            Task { @MainActor in
+                let ok = await testMagicReview()
+                log(ok ? "MAGIC REVIEW OK" : "MAGIC REVIEW FAILED")
+                exit(ok ? 0 : 1)
+            }
+            return
+        }
         if args.contains("--magic-models-test") {
             Task { @MainActor in
                 let ok = testMagicModels()
@@ -4094,6 +4102,54 @@ enum SelfTest {
         let good = codexOK && agyOK && nameOK
         log("MAGIC MODELS \(good ? "OK" : "FAIL") codex=\(codexOK) agy=\(agyOK) name=\(nameOK)")
         return good
+    }
+
+    private static func testMagicReview() async -> Bool {
+        let model = EditorModel()
+        let track = model.project.videoTracks[0].id
+        let a = Clip(trackID: track, kind: .solid, start: 0, duration: 2)
+        let b = Clip(trackID: track, kind: .solid, start: 4, duration: 2)
+        model.mutate { $0.clips = [a, b] }
+        let base = model.project
+        var draft = base
+        draft.clips[0].duration = 3
+        var accepted = 0
+        MagicReview.offer(model, base: base, result: draft, summary: "Extend first") { accepted += 1 }
+        guard let review = MagicState.shared.review, model.project == base,
+              MagicState.shared.stage == nil else { return false }
+        model.mutate { $0.clips[1].start = 5 }
+        let manual = model.project
+        guard review.apply(), !review.apply(), accepted == 1,
+              model.project.clips[0].duration == 3, model.project.clips[1].start == 5 else { return false }
+        model.undo()
+        guard model.project == manual else { return false }
+        var clash = base
+        clash.clips[1].start = 2.5
+        guard review.proposal.merged(into: clash) == nil else { return false }
+        clash = base
+        clash.clips.removeFirst()
+        guard review.proposal.merged(into: clash) == nil else { return false }
+        MagicReview.offer(model, base: base, result: draft, summary: "Conflict") { accepted += 1 }
+        model.mutate { $0.clips[0].duration = 1 }
+        let before = model.project
+        guard MagicState.shared.review?.apply() == false else { return false }
+        MagicShow.stopAll()
+        guard model.project == before, accepted == 1, MagicState.shared.review == nil,
+              !MagicState.shared.busy else { return false }
+
+        // Exercise the local request path, including a user edit before planning runs.
+        model.mutate { $0.clips[0].kind = .image }
+        LocalMagic.run("Add a title 'Morning' at the start", model: model)
+        model.mutate { $0.clips[1].start = 8 }
+        let edited = model.project
+        for _ in 0..<100 where MagicState.shared.review == nil {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard let title = MagicState.shared.review, model.project == edited,
+              title.proposal.result.clips.contains(where: { $0.kind == .text }),
+              title.apply(), model.project.clips.count == 3 else { return false }
+        model.magicChat.undo(in: model)
+        return model.project == edited
     }
 
     /// Checks Magic chat scoping, undo safety, interruption, and provider isolation (including Antigravity).
